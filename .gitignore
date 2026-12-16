@@ -1,0 +1,24 @@
+# Python cache & virtualenv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# Secrets & local credentials (NEVER commit API keys!)
+.env
+.env.*
+.streamlit/secrets.toml
+
+# SQLite WAL temporary journal files (keep main data/taifex.db tracked for Streamlit Cloud)
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
