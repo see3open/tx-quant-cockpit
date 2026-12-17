@@ -1,12 +1,15 @@
-"""Google Gemini AI Quantitative Strategist with dual-engine live market grounding.
+"""Google Gemini AI Quantitative Strategist — Unified Gemini 4 Neon + Always-On Live Grounding.
 
 Uses the current `google-genai` SDK (>= 3.8.0) and Interactions API (`client.interactions.create`).
-Combines:
-  1. Official TAIFEX & TWSE verified chips data from SQLite.
-  2. Live US equities (SOX, NASDAQ, S&P 500, TSM ADR, NVDA, VIX, 10Y Treasury, USD/TWD)
-     and Google News RSS headlines (100% free, always available).
-  3. Optional Gemini native `google_search` grounding (auto-used on Paid tier keys, with instant
-     seamless fallback to live Yahoo+RSS grounding on Free tier keys or 429/503 spikes).
+Always combines:
+  1. Official TAIFEX & TWSE verified chips data + 台指期「全」（夜盤＋日盤合併）from SQLite.
+  2. Real-time TAIFEX MIS live TX night/day quote (盤後夜盤即時走勢).
+  3. Live US equities (SOX, NASDAQ, S&P 500, TSM ADR, NVDA, VIX, 10Y Treasury, USD/TWD)
+     and Google News RSS headlines (always enabled).
+  4. User's explicit Long / Short strategy stance from Tab 3 (多單 / 空單風控連動).
+
+Primary model is unified as `gemini-4-neon` (with automatic seamless fallback to Free-Tier
+available Gemini models only when the API key has 0 Paid-Tier quota on `gemini-4-neon`).
 """
 
 from __future__ import annotations
@@ -18,32 +21,31 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from core.fetcher import fetch_taifex_live_tx_quote
 from core.us_market import fetch_live_macro_bundle, format_macro_bundle_text
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-SUPPORTED_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-3.1-flash-lite",
-    "gemini-4-neon",
-)
+DEFAULT_GEMINI_MODEL = "gemini-4-neon"
 FALLBACK_ORDER = (
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
 )
 
-SYSTEM_INSTRUCTION = """你是一位專精台灣期貨市場（臺股期貨 TX、小台 MTX、微台 TMF）與全球總體經濟的資深量化交易策略師。
+SYSTEM_INSTRUCTION = """你是一位專精台灣期貨市場（臺股期貨「全」＝夜盤＋日盤、大台 TX、小台 MTX、微台 TMF）與全球總體經濟的資深量化交易策略師。
 你的任務是結合：
-1. 使用者提供的「期交所（TAIFEX）與證交所（TWSE）官方真實籌碼與量化模型數據」
-2. 「即時美股行情（費城半導體 SOX、那斯達克 NASDAQ、S&P 500、台積電 ADR、輝達 NVDA、VIX、美債殖利率、台幣匯率）與最新財經新聞」
+1. 「期交所（TAIFEX）與證交所（TWSE）官方真實籌碼、台指期全（夜盤＋日盤合併走勢）與最新即時夜盤／日盤報價」
+2. 「即時美股行情（費半 SOX、那指 NASDAQ、S&P 500、台積電 ADR、輝達 NVDA、VIX、美債殖利率、台幣匯率）與最新財經頭條」
+3. 「使用者目前打算操作的方向（多單策略 或 空單策略）」
 
-寫出客觀、精準、可直接輔助風控決策的繁體中文盤後戰情分析。
+寫出**淺顯易懂、專業術語皆附白話解釋、可直接輔助風控決策**的繁體中文盤後戰情分析。
 
 嚴格規範：
-- 所有台指期籌碼與美股數字必須精確引用提供的真實數據，絕不可自行捏造點位、口數或漲跌幅。
-- 若發現「籌碼面超跌但美股／費半／TSM ADR 或總經新聞存在重大利空（如通膨超預期、升息信號、重挫）」，務必明確提出「防接刀警示」。
-- 回答簡潔有力、條理分明、具備可執行的觀察點位與風控紀律，避免空泛套話；最後附上一行簡短風險揭露（僅供量化研究與風控參考，非投資建議）。"""
+- 所有台指期籌碼、台指全／夜盤點位與美股數字必須精確引用提供的真實數據，絕不可自行捏造數字。
+- 請用一般投資人 30 秒就能看懂的白話風格解讀（例如提到「負乖離」、「散戶多空比」、「VWAP 成本」、「逆價差」時，務必順手說清楚對多單或空單意味著什麼）。
+- 針對使用者選擇的「做多（多單）」或「做空（空單）」方向，給出具體的勝率評估、風險警示與關鍵防守點位。
+- 若發現「籌碼面看似超跌，但美股／費半／夜盤或總經新聞存在重大利空」，務必明確給出「防接刀警示」；反之若使用者選空單而夜盤／美股強噴，務必給出「防軋空警示」。
+- 最後附上一行簡短風險揭露（僅供量化研究與風控參考，非投資建議）。"""
 
 
 def resolve_gemini_api_key(explicit_key: str | None = None) -> str:
@@ -70,11 +72,10 @@ def _build_client(api_key: str):
 
     if not api_key:
         raise ValueError("尚未設定 GEMINI_API_KEY。請於側邊欄或 Streamlit Secrets 填入您的 Google Gemini API Key。")
-    # Disable slow multi-minute internal retries so our smart fallback switches in <1s on 429/503
     return genai.Client(
         api_key=api_key,
         http_options={
-            "timeout": 40_000,
+            "timeout": 45_000,
             "retry_options": {"attempts": 1},
         },
     )
@@ -121,27 +122,26 @@ def _extract_grounding_metadata(interaction: Any) -> tuple[list[str], list[dict[
     return queries, sources
 
 
-def _call_with_smart_fallback(
+def _call_neon_with_fallback(
     client: Any,
-    preferred_model: str,
     prompt: str,
-    try_native_search: bool,
     previous_interaction_id: str | None = None,
-) -> tuple[Any, str, str]:
+) -> tuple[Any, str, str, str]:
     """
-    Call client.interactions.create with fast failover across search modes and models.
-    Returns (interaction, used_model, grounding_mode).
+    Always try `gemini-4-neon` first (with native google_search, then with embedded live macro/news).
+    If the key is on Free Tier (429 limit:0) or experiences temporary 503, seamlessly fall back
+    so the cockpit never breaks, and return a transparent fallback note.
+    Returns: (interaction, used_model, grounding_mode, fallback_notice)
     """
-    candidate_models = [preferred_model] + [m for m in FALLBACK_ORDER if m != preferred_model]
+    attempts: list[tuple[str, bool]] = [
+        ("gemini-4-neon", True),
+        ("gemini-4-neon", False),
+        ("gemini-4-hydrogen", False),
+        ("gemini-3.5-flash-lite", False),
+        ("gemini-3.1-flash-lite", False),
+    ]
     last_error: Exception | None = None
-
-    # Attempt plan: if native search enabled, try preferred model with native google_search first,
-    # then fall back seamlessly to direct model inference (which already embeds live US quotes + RSS news).
-    attempts: list[tuple[str, bool]] = []
-    if try_native_search:
-        attempts.append((preferred_model, True))
-    for m in candidate_models:
-        attempts.append((m, False))
+    neon_free_tier_blocked = False
 
     for model_name, use_search_tool in attempts:
         kwargs: dict[str, Any] = {
@@ -149,30 +149,43 @@ def _call_with_smart_fallback(
             "system_instruction": SYSTEM_INSTRUCTION,
             "input": prompt,
         }
-        if previous_interaction_id and not use_search_tool:
-            kwargs["previous_interaction_id"] = previous_interaction_id
-        elif previous_interaction_id and use_search_tool:
+        if previous_interaction_id:
             kwargs["previous_interaction_id"] = previous_interaction_id
         if use_search_tool:
             kwargs["tools"] = [{"type": "google_search"}]
 
         try:
             interaction = client.interactions.create(**kwargs)
-            mode = "Gemini 原生 Google Search + 即時美股/新聞" if use_search_tool else "即時美股/Google News 檢索 + Gemini"
-            return interaction, model_name, mode
+            mode = "原生 Google Search + 即時美股/夜盤" if use_search_tool else "即時美股/新聞/台指夜盤聯網檢索"
+            notice = ""
+            if model_name != "gemini-4-neon":
+                if neon_free_tier_blocked:
+                    notice = (
+                        f"已預設優先呼叫 `gemini-4-neon`，但偵測目前 API Key 屬免費方案（Free Tier 對 Neon 限額為 0），"
+                        f"已自動備援 `{model_name}` 完成分析；若於 Google AI Studio 開啟計費 (Paid Tier) 將自動直跑 `gemini-4-neon`。"
+                    )
+                else:
+                    notice = f"`gemini-4-neon` 暫時尖峰滿載，已自動備援 `{model_name}` 完成本次分析。"
+            return interaction, model_name, mode, notice
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             err_msg = str(exc).lower()
-            # If key itself is invalid/unauthorized (401/403 api key invalid), stop immediately
             if "api_key_invalid" in err_msg or "invalid api key" in err_msg or "unauthenticated" in err_msg:
                 raise
-            # If previous_interaction_id caused a model-mismatch error on fallback, retry cleanly without it
+            if model_name == "gemini-4-neon" and ("free tier" in err_msg or "limit: 0" in err_msg or "429" in err_msg):
+                neon_free_tier_blocked = True
             if previous_interaction_id and ("previous_interaction" in err_msg or "not found" in err_msg or "model" in err_msg):
                 kwargs.pop("previous_interaction_id", None)
                 try:
                     interaction = client.interactions.create(**kwargs)
-                    mode = "Gemini 原生 Google Search + 即時美股/新聞" if use_search_tool else "即時美股/Google News 檢索 + Gemini"
-                    return interaction, model_name, mode
+                    mode = "原生 Google Search + 即時美股/夜盤" if use_search_tool else "即時美股/新聞/台指夜盤聯網檢索"
+                    notice = ""
+                    if model_name != "gemini-4-neon" and neon_free_tier_blocked:
+                        notice = (
+                            f"目前 API Key 屬免費方案（Free Tier 對 Neon 限額為 0），已自動備援 `{model_name}`；"
+                            "於 AI Studio 開啟計費即自動直跑 `gemini-4-neon`。"
+                        )
+                    return interaction, model_name, mode, notice
                 except Exception as exc2:  # noqa: BLE001
                     last_error = exc2
             continue
@@ -183,9 +196,11 @@ def _call_with_smart_fallback(
 def build_market_context_snapshot(
     master_df: pd.DataFrame,
     safety_eval: Mapping[str, Any],
+    strategy_direction: str = "多單",
     pyramid_risk: Mapping[str, Any] | None = None,
+    live_tx_quote: Mapping[str, Any] | None = None,
 ) -> str:
-    """Serialize verified TAIFEX/TWSE latest metrics and 5-day trend into structured context."""
+    """Serialize verified TAIFEX/TWSE chips, TX Full (night+day), live MIS quote, and Long/Short stance."""
     if master_df.empty:
         return "目前無市場資料。"
 
@@ -202,47 +217,60 @@ def build_market_context_snapshot(
             return fallback
         return f"{int(round(float(v))):+,}" if signed else f"{int(round(float(v))):,}"
 
-    valid_mg = master_df.dropna(subset=["margin_balance_billion"])
-    mg_row = valid_mg.iloc[-1] if not valid_mg.empty else latest
-    mg_date_tag = (
-        f"({mg_row['trade_date']} 最新已公布)"
-        if pd.isna(latest.get("margin_balance_billion"))
-        else f"({latest['trade_date']})"
-    )
+    mg_date_tag = str(latest.get("margin_as_of_date") or latest["trade_date"])
+    mg_pending_note = "（今日融資約 21:00 後公布，先沿用最新已公布日）" if latest.get("margin_is_pending") else ""
 
     lines = [
-        f"【最新交易日】：{latest['trade_date']}",
-        f"【台指期行情】：近月 ({latest['front_month']}) 開 {_f(latest['front_open'], ',.0f')} / 高 {_f(latest['front_high'], ',.0f')} / 低 {_f(latest['front_low'], ',.0f')} / 收 {_f(latest['front_close'], ',.0f')}，量 {_i(latest['front_volume'])}、OI {_i(latest['front_oi'])}",
-        f"【次月轉倉】：次月 ({latest['next_month']}) 收 {_f(latest['next_close'], ',.0f')}，量 {_i(latest['next_volume'])}、OI {_i(latest['next_oi'])} / 全市場總 OI {_i(latest['total_oi'])}",
-        f"【現貨與價差】：加權指數收 {_f(latest['taiex_close'])}（漲跌 {_f(latest.get('taiex_change_pts'), '+,.2f')}）、成交值 {_f(latest.get('trade_value_billion'), ',.1f')} 億、20MA 乖離 {_f(latest.get('taiex_bias_20d_pct'), '+.2f')}%、期現貨正逆價差 {_f(latest.get('basis_pts'), '+.2f')} 點",
-        f"【外資大台籌碼】：未平倉淨口數 {_i(latest['net_oi'], signed=True)} 口（單日 {_i(latest['net_oi_change'], signed=True)} 口 / 近 3 日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)} 口）",
-        f"【外資持倉成本線】：",
-        f"  - 版本 A（收盤價加權）：成本 {_f(latest['avg_cost_close'])}、緩衝 {_f(latest['buffer_pts_close'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_close'], '+,.2f')} 億、累計已實現 {_f(latest['realized_billion_close'], '+,.2f')} 億",
-        f"  - 版本 B（期交所真實 VWAP）：成本 {_f(latest['avg_cost_vwap'])}、緩衝 {_f(latest['buffer_pts_vwap'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_vwap'], '+,.2f')} 億、累計已實現 {_f(latest['realized_billion_vwap'], '+,.2f')} 億",
-        f"  - 當日外資真實成交均價：多方 VWAP {_f(latest['long_vwap'])} / 空方 VWAP {_f(latest['short_vwap'])}",
-        f"【散戶反指標】：微台 (TMF) 散戶多空比 {_f(latest.get('tmf_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('tmf_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('tmf_total_oi'))}）；小台 (MTX) 散戶多空比 {_f(latest.get('mtx_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('mtx_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('mtx_total_oi'))}）",
-        f"【現貨法人與融資】：外資現貨 {_f(latest.get('spot_foreign_net_b'), '+.2f')} 億、三大法人合計 {_f(latest.get('spot_total_net_b'), '+.2f')} 億；融資餘額 {mg_date_tag} {_f(mg_row.get('margin_balance_billion'))} 億（日增減 {_f(mg_row.get('margin_change_billion'), '+.2f')} 億 / 近5日 {_f(mg_row.get('margin_5d_chg_pct'), '+.2f')}%）",
-        f"【左側抄底安全評分】：{safety_eval.get('score_total', 0):.1f} / 100（{safety_eval.get('signal_label', '')}）",
+        f"【最新完整交易日】：{latest['trade_date']}",
+        f"【台指期「全」（夜盤＋日盤合併完整走勢）】：",
+        f"  - 近月契約 ({latest['front_month']}) 全日：開 {_f(latest.get('all_open'), ',.0f')} / 高 {_f(latest.get('all_high'), ',.0f')} / 低 {_f(latest.get('all_low'), ',.0f')} / 收 {_f(latest.get('all_close'), ',.0f')}（全盤振幅 {_f(latest.get('all_range_pts'), ',.0f')} 點、全盤總量 {_i(latest.get('all_volume'))} 口）",
+        f"  - 當日盤後夜盤：開 {_f(latest.get('night_open'), ',.0f')} / 高 {_f(latest.get('night_high'), ',.0f')} / 低 {_f(latest.get('night_low'), ',.0f')} / 收 {_f(latest.get('night_close'), ',.0f')}（夜盤量 {_i(latest.get('night_volume'))} 口）",
+        f"  - 當日一般日盤：開 {_f(latest['front_open'], ',.0f')} / 高 {_f(latest['front_high'], ',.0f')} / 低 {_f(latest['front_low'], ',.0f')} / 收 {_f(latest['front_close'], ',.0f')}（日盤量 {_i(latest['front_volume'])} 口、OI {_i(latest['front_oi'])} 口）",
+        f"【次月轉倉】：次月 ({latest['next_month']}) 收 {_f(latest['next_close'], ',.0f')}、OI {_i(latest['next_oi'])} / 全市場總 OI {_i(latest['total_oi'])}",
     ]
+
+    if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
+        act = live_tx_quote["active"]
+        lines.append(
+            f"【期交所即時最新盤況 ({live_tx_quote.get('active_label', '即時')})】："
+            f"{act.get('name')} 最新價 {_f(act.get('last'), ',.0f')}（漲跌 {_f(act.get('diff'), '+,.0f')} 點 / {_f(act.get('diff_pct'), '+.2f')}%），"
+            f"開 {_f(act.get('open'), ',.0f')} / 高 {_f(act.get('high'), ',.0f')} / 低 {_f(act.get('low'), ',.0f')} / 量 {_i(act.get('volume'))} 口（報價時間 {act.get('time')}）"
+        )
+        if live_tx_quote.get("day") and live_tx_quote.get("night"):
+            dq = live_tx_quote["day"]
+            nq = live_tx_quote["night"]
+            lines.append(
+                f"  - 即時日盤：{dq.get('last'):,.0f} ({dq.get('diff'):+,.0f}) ｜ 即時夜盤：{nq.get('last'):,.0f} ({nq.get('diff'):+,.0f}，量 {nq.get('volume'):,})"
+            )
+
+    lines.extend(
+        [
+            f"【現貨與價差】：加權指數收 {_f(latest['taiex_close'])}（漲跌 {_f(latest.get('taiex_change_pts'), '+,.2f')}）、成交值 {_f(latest.get('trade_value_billion'), ',.1f')} 億、20MA 乖離 {_f(latest.get('taiex_bias_20d_pct'), '+.2f')}%、期現貨正逆價差 {_f(latest.get('basis_pts'), '+.2f')} 點",
+            f"【外資大台籌碼】：未平倉淨口數 {_i(latest['net_oi'], signed=True)} 口（單日 {_i(latest['net_oi_change'], signed=True)} 口 / 近 3 日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)} 口）",
+            f"【外資持倉成本線】：",
+            f"  - 版本 A（收盤價加權）：成本 {_f(latest['avg_cost_close'])}、緩衝 {_f(latest['buffer_pts_close'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_close'], '+,.2f')} 億",
+            f"  - 版本 B（期交所真實 VWAP）：成本 {_f(latest['avg_cost_vwap'])}、緩衝 {_f(latest['buffer_pts_vwap'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_vwap'], '+,.2f')} 億",
+            f"【散戶反指標】：微台 (TMF) 散戶多空比 {_f(latest.get('tmf_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('tmf_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('tmf_total_oi'))}）；小台 (MTX) 散戶多空比 {_f(latest.get('mtx_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('mtx_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('mtx_total_oi'))}）",
+            f"【現貨法人與融資】：外資現貨 {_f(latest.get('spot_foreign_net_b'), '+.2f')} 億、三大法人合計 {_f(latest.get('spot_total_net_b'), '+.2f')} 億；融資餘額 (基準日 {mg_date_tag}{mg_pending_note}) {_f(latest.get('margin_balance_billion'))} 億（日增減 {_f(latest.get('margin_change_billion'), '+.2f')} 億 / 近5日清洗 {_f(latest.get('margin_5d_chg_pct'), '+.2f')}%）",
+            f"【左側抄底安全評分】：{safety_eval.get('score_total', 0):.1f} / 100（{safety_eval.get('signal_label', '')}）",
+        ]
+    )
     for b in safety_eval.get("breakdown", []):
         lines.append(f"  - {b['factor']}：{b['raw_value']} -> {b['score']}/{b['max_score']} 分（{b['note']}）")
 
-    lines.append("\n【近 5 個交易日籌碼走勢】：")
+    lines.append("\n【近 5 個交易日籌碼與「台指期全」走勢】：")
     for _, r in recent5.iterrows():
         lines.append(
-            f"  - {r['trade_date']} | TX收 {_f(r['front_close'], ',.0f')} | 外資淨OI {_i(r['net_oi'], signed=True)} "
-            f"| 微台散戶比 {_f(r.get('tmf_retail_ratio_pct'), '+.1f')}% | 小台散戶比 {_f(r.get('mtx_retail_ratio_pct'), '+.1f')}% "
-            f"| 融資 {_f(r.get('margin_balance_billion'), ',.1f')}億 | 評分 {_f(r.get('dip_safety_score'), '.1f')}"
+            f"  - {r['trade_date']} | 台指全(高{_f(r.get('all_high'), ',.0f')}/低{_f(r.get('all_low'), ',.0f')}/收{_f(r['front_close'], ',.0f')}) "
+            f"| 外資淨OI {_i(r['net_oi'], signed=True)} | 微台散戶比 {_f(r.get('tmf_retail_ratio_pct'), '+.1f')}% "
+            f"| 融資5日 {_f(r.get('margin_5d_chg_pct'), '+.2f')}% | 評分 {_f(r.get('dip_safety_score'), '.1f')}"
         )
 
+    lines.append(f"\n【使用者目前操作意向（來自 Tab 3 金字塔風控方向）】：**{strategy_direction}**")
     if pyramid_risk and pyramid_risk.get("valid"):
-        lines.append("\n【使用者模擬金字塔倉位（Tab 3 風控設定）】：")
         lines.append(
-            f"  - 方向：{pyramid_risk['net_direction']}、總口數 {pyramid_risk['total_qty']} 口、綜合均價 {pyramid_risk['avg_entry_price']:,.1f}、實際槓桿 {pyramid_risk['actual_leverage']:.2f}x"
-        )
-        lines.append(
-            f"  - 盤後追繳點位：{pyramid_risk.get('margin_call_price')}（緩衝 {pyramid_risk.get('pts_to_margin_call')} 點）、"
-            f"盤中 25% 砍倉點位：{pyramid_risk.get('liquidation_price')}（緩衝 {pyramid_risk.get('pts_to_liquidation')} 點）"
+            f"  - 試算倉位參考：{pyramid_risk['net_direction']} {pyramid_risk['total_qty']} 口、綜合均價 {pyramid_risk['avg_entry_price']:,.1f}、實際槓桿 {pyramid_risk['actual_leverage']:.2f}x、"
+            f"盤後追繳 {pyramid_risk.get('margin_call_price')}、盤中 25% 砍倉 {pyramid_risk.get('liquidation_price')}"
         )
 
     return "\n".join(lines)
@@ -252,60 +280,73 @@ def generate_daily_ai_brief(
     master_df: pd.DataFrame,
     safety_eval: Mapping[str, Any],
     api_key: str | None = None,
-    model: str = DEFAULT_GEMINI_MODEL,
+    strategy_direction: str = "多單",
     pyramid_risk: Mapping[str, Any] | None = None,
-    enable_google_search: bool = True,
     macro_bundle: dict[str, Any] | None = None,
+    live_tx_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate a live grounded daily futures & macro brief using Gemini Interactions API."""
+    """Generate a live grounded daily brief using unified Gemini 4 Neon + always-on global & TX Full grounding."""
     resolved_key = resolve_gemini_api_key(api_key)
     client = _build_client(resolved_key)
 
-    bundle = macro_bundle if macro_bundle is not None else (fetch_live_macro_bundle() if enable_google_search else {})
+    bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
+    live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(master_df, safety_eval, pyramid_risk=pyramid_risk)
+    context_text = build_market_context_snapshot(
+        master_df,
+        safety_eval,
+        strategy_direction=strategy_direction,
+        pyramid_risk=pyramid_risk,
+        live_tx_quote=live_tx,
+    )
     latest_date = str(master_df["trade_date"].iloc[-1])
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     prompt = f"""目前時間：{now_tw}（台北時間）。
 
-=== 一、期交所與證交所官方真實籌碼（最新資料日 {latest_date}） ===
+=== 一、台指期「全」（夜盤＋日盤）即時盤況與官方籌碼（最新交易日 {latest_date}） ===
 {context_text}
 
-=== 二、即時國際盤勢與財經新聞檢索 ===
-{macro_text if macro_text else "（使用者已關閉即時聯網檢索，僅依上方籌碼分析）"}
+=== 二、即時國際美股行情與財經新聞頭條（永遠啟用聯網檢索） ===
+{macro_text}
 
-請綜合上述所有真實數據與國際財經頭條，產出以下 5 個結構化段落（使用 Markdown 標題與精簡條列）：
-1. **一、核心多空定調與黑天鵝檢核**（一句話結論 + 結合美股／費半／總經事件評估是否為「假超跌・防接刀」陷阱）
-2. **二、美股連動與重大總經快訊**（引用具體費半 SOX、那指、TSM ADR、VIX、美債與頭條新聞，評估對下一個台指交易日開盤的實質影響）
-3. **三、外資成本防線與轉倉解讀**（解析外資大台淨空單變化、VWAP 成本緩衝區間與近次月轉倉結構）
-4. **四、散戶反指標與融資清洗狀態**（解讀微台／小台散戶多空比與融資餘額是否已達安全清洗標準）
-5. **五、明日關鍵觀察位與保證金風控建議**（列出觀察支撐／壓力區、加碼或減碼觸發條件，並針對模擬倉位提出紀律提醒）
+請以「白話好懂、抓重點、可直接執行」的風格，產出以下 5 個結構化段落（Markdown）：
+1. **一、30 秒白話總結與【{strategy_direction}】方向評估**（先給一句白話結論：現在適不適合做「{strategy_direction}」？有沒有黑天鵝／防接刀或防軋空警示？）
+2. **二、台指期「全」夜盤即時動態 × 美股連動**（結合即時夜盤最新價、費半 SOX、那指、台積電 ADR、VIX、美債與頭條新聞，解讀夜盤領先訊號與明日開盤跳空風險）
+3. **三、外資成本防線與籌碼白話解讀**（外資淨空單、VWAP 成本緩衝與換月轉倉，白話說明外資現在是穩賺壓盤還是有被軋空壓力）
+4. **四、散戶反指標與融資清洗進度**（微台／小台散戶多空比與融資近 5 日清洗幅度，白話判斷散戶有沒有洗乾淨）
+5. **五、針對您的【{strategy_direction}】關鍵觀察價位與風控紀律**（明確列出觀察支撐／壓力、加碼與停損觸發點，並針對目前模擬槓桿／追繳／砍倉水位給予白話提醒）
 """
 
-    interaction, used_model, grounding_mode = _call_with_smart_fallback(
+    interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
         client=client,
-        preferred_model=model,
         prompt=prompt,
-        try_native_search=enable_google_search,
     )
     output_text = (getattr(interaction, "output_text", None) or "").strip()
     queries, sources = _extract_grounding_metadata(interaction)
 
-    # Merge live Yahoo Finance + Google News RSS sources so citations are always rich & verifiable
     seen_urls = {s["url"] for s in sources}
-    if bundle:
-        if not queries and enable_google_search:
-            queries = ["Yahoo Finance (^SOX / ^IXIC / TSM / NVDA / ^VIX / ^TNX / TWD=X)", "Google News RSS (美股/費半/台積電ADR/台指期/聯準會)"]
-        for n in bundle.get("news", []):
-            if n.get("url") and n["url"] not in seen_urls:
-                seen_urls.add(n["url"])
-                sources.append({"title": n["title"], "url": n["url"]})
+    if not queries:
+        queries = [
+            "TAIFEX MIS 即時台指期夜盤／日盤報價",
+            "Yahoo Finance (^SOX / ^IXIC / ^GSPC / TSM / NVDA / ^VIX / ^TNX / TWD=X)",
+            "Google News RSS (美股/費半/台積電ADR/台指期/聯準會)",
+        ]
+    for n in bundle.get("news", []):
+        if n.get("url") and n["url"] not in seen_urls:
+            seen_urls.add(n["url"])
+            sources.append({"title": n["title"], "url": n["url"]})
+
+    model_label = f"{used_model} ({grounding_mode})"
+    if fallback_notice:
+        output_text = f"> 💡 **模型狀態提醒**：{fallback_notice}\n\n" + output_text
 
     return {
         "trade_date": latest_date,
-        "model": f"{used_model} ({grounding_mode})",
+        "model": model_label,
         "raw_model": used_model,
+        "fallback_notice": fallback_notice,
+        "strategy_direction": strategy_direction,
         "markdown": output_text,
         "queries": queries,
         "sources": sources,
@@ -321,45 +362,49 @@ def ask_ai_followup(
     master_df: pd.DataFrame,
     safety_eval: Mapping[str, Any],
     api_key: str | None = None,
-    model: str = DEFAULT_GEMINI_MODEL,
     previous_interaction_id: str | None = None,
+    strategy_direction: str = "多單",
     pyramid_risk: Mapping[str, Any] | None = None,
-    enable_google_search: bool = True,
     macro_bundle: dict[str, Any] | None = None,
+    live_tx_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Answer an interactive trader question grounded in local TAIFEX data + live global quotes/news."""
+    """Answer an interactive trader question using unified Gemini 4 Neon + always-on live grounding."""
     resolved_key = resolve_gemini_api_key(api_key)
     client = _build_client(resolved_key)
 
-    bundle = macro_bundle if macro_bundle is not None else (fetch_live_macro_bundle() if enable_google_search else {})
+    bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
+    live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(master_df, safety_eval, pyramid_risk=pyramid_risk)
+    context_text = build_market_context_snapshot(
+        master_df,
+        safety_eval,
+        strategy_direction=strategy_direction,
+        pyramid_risk=pyramid_risk,
+        live_tx_quote=live_tx,
+    )
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     user_input = (
-        f"[目前台北時間 {now_tw}]\n"
-        f"最新台指期真實數據：\n{context_text}\n\n"
+        f"[目前台北時間 {now_tw}｜使用者方向：{strategy_direction}]\n"
+        f"最新台指期「全」與籌碼數據：\n{context_text}\n\n"
         f"{macro_text}\n\n"
         f"使用者提問：{question}\n"
-        "請結合上述台指期籌碼數據與最新美股／財經新聞，給出具體、有數據支撐的繁體中文回覆。"
+        "請用淺顯白話搭配具體數據給出直接可執行的回覆。"
     )
 
-    interaction, used_model, grounding_mode = _call_with_smart_fallback(
+    interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
         client=client,
-        preferred_model=model,
         prompt=user_input,
-        try_native_search=enable_google_search,
         previous_interaction_id=previous_interaction_id,
     )
     output_text = (getattr(interaction, "output_text", None) or "").strip()
     queries, sources = _extract_grounding_metadata(interaction)
 
     seen_urls = {s["url"] for s in sources}
-    if bundle:
-        for n in bundle.get("news", [])[:5]:
-            if n.get("url") and n["url"] not in seen_urls:
-                seen_urls.add(n["url"])
-                sources.append({"title": n["title"], "url": n["url"]})
+    for n in bundle.get("news", [])[:5]:
+        if n.get("url") and n["url"] not in seen_urls:
+            seen_urls.add(n["url"])
+            sources.append({"title": n["title"], "url": n["url"]})
 
     return {
         "markdown": output_text,
@@ -367,4 +412,5 @@ def ask_ai_followup(
         "sources": sources,
         "interaction_id": getattr(interaction, "id", None),
         "model": f"{used_model} ({grounding_mode})",
+        "fallback_notice": fallback_notice,
     }

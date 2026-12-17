@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 TAIFEX_INST_FUT_URL = "https://www.taifex.com.tw/cht/3/futContractsDateDown"
 TAIFEX_OPENAPI_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
 TAIFEX_DAILY_FUT_URL = "https://www.taifex.com.tw/cht/3/dlFutDataDown"
+TAIFEX_MIS_QUOTE_URL = "https://mis.taifex.com.tw/futures/api/getQuoteList"
 
 TWSE_MI_5MINS_HIST_URL = "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST"
 TWSE_FMTQIK_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK"
@@ -247,12 +248,20 @@ def fetch_taifex_inst_fut(
 # 2. TAIFEX 期貨每日行情 (OpenAPI + dlFutDataDown)
 # ---------------------------------------------------------------------------
 
-def _aggregate_contracts_to_daily(contract_rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Aggregate single-leg 一般 contracts per (trade_date, contract) into front/next/total_oi."""
+def _aggregate_contracts_to_daily(
+    contract_rows: list[dict[str, object]],
+    night_rows: list[dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    """Aggregate single-leg 一般 contracts + 盤後 night rows per (trade_date, contract) into day/night/full."""
     grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
     for r in contract_rows:
         key = (str(r["trade_date"]), str(r["contract"]))
         grouped.setdefault(key, []).append(r)
+
+    night_lookup: dict[tuple[str, str, str], dict[str, object]] = {}
+    for nr in (night_rows or []):
+        nkey = (str(nr["trade_date"]), str(nr["contract"]), str(nr["contract_month"]))
+        night_lookup[nkey] = nr
 
     daily_rows: list[dict[str, object]] = []
     for (trade_date, contract), items in sorted(grouped.items()):
@@ -270,7 +279,6 @@ def _aggregate_contracts_to_daily(contract_rows: list[dict[str, object]]) -> lis
         monthly.sort(key=lambda x: str(x["contract_month"]))
 
         if not monthly:
-            # Fallback if close is missing for all monthly rows
             monthly = [
                 x
                 for x in items
@@ -281,17 +289,41 @@ def _aggregate_contracts_to_daily(contract_rows: list[dict[str, object]]) -> lis
         front = monthly[0] if len(monthly) >= 1 else None
         nxt = monthly[1] if len(monthly) >= 2 else None
 
+        front_month = str(front["contract_month"]) if front else None
+        front_open = front["open"] if front else None
+        front_high = front["high"] if front else None
+        front_low = front["low"] if front else None
+        front_close = front["close"] if front else None
+        front_volume = int(front["volume"]) if front else 0
+
+        # Match front-month night session (盤後) to build official 台指期「全」 (night + day)
+        night = night_lookup.get((trade_date, contract, front_month)) if front_month else None
+        night_open = night["open"] if night else None
+        night_high = night["high"] if night else None
+        night_low = night["low"] if night else None
+        night_close = night["close"] if night else None
+        night_volume = int(night["volume"]) if night else 0
+
+        highs = [v for v in (night_high, front_high) if v is not None]
+        lows = [v for v in (night_low, front_low) if v is not None]
+
+        all_open = night_open if night_open is not None else front_open
+        all_high = max(highs) if highs else front_high
+        all_low = min(lows) if lows else front_low
+        all_close = front_close
+        all_volume = night_volume + front_volume
+
         daily_rows.append(
             {
                 "trade_date": trade_date,
                 "contract": contract,
-                "front_month": front["contract_month"] if front else None,
-                "front_open": front["open"] if front else None,
-                "front_high": front["high"] if front else None,
-                "front_low": front["low"] if front else None,
-                "front_close": front["close"] if front else None,
+                "front_month": front_month,
+                "front_open": front_open,
+                "front_high": front_high,
+                "front_low": front_low,
+                "front_close": front_close,
                 "front_settle": front["settle"] if front else None,
-                "front_volume": int(front["volume"]) if front else 0,
+                "front_volume": front_volume,
                 "front_oi": int(front["oi"]) if front else 0,
                 "next_month": nxt["contract_month"] if nxt else None,
                 "next_open": nxt["open"] if nxt else None,
@@ -303,6 +335,16 @@ def _aggregate_contracts_to_daily(contract_rows: list[dict[str, object]]) -> lis
                 "next_oi": int(nxt["oi"]) if nxt else 0,
                 "total_volume": total_volume,
                 "total_oi": total_oi,
+                "night_open": night_open,
+                "night_high": night_high,
+                "night_low": night_low,
+                "night_close": night_close,
+                "night_volume": night_volume,
+                "all_open": all_open,
+                "all_high": all_high,
+                "all_low": all_low,
+                "all_close": all_close,
+                "all_volume": all_volume,
             }
         )
 
@@ -312,7 +354,7 @@ def _aggregate_contracts_to_daily(contract_rows: list[dict[str, object]]) -> lis
 def fetch_taifex_openapi_latest(
     session: requests.Session | None = None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Fetch latest trading day futures quotes from TAIFEX OpenAPI."""
+    """Fetch latest trading day futures quotes (both 一般 & 盤後) from TAIFEX OpenAPI."""
     sess = session or build_session()
     resp = sess.get(TAIFEX_OPENAPI_FUT_URL, timeout=30)
     resp.raise_for_status()
@@ -321,12 +363,13 @@ def fetch_taifex_openapi_latest(
         return [], []
 
     contract_rows: list[dict[str, object]] = []
+    night_rows: list[dict[str, object]] = []
     for item in data:
         contract = str(item.get("Contract", "")).strip()
         if contract not in TARGET_CONTRACTS:
             continue
         session_name = str(item.get("TradingSession", "")).strip()
-        if session_name != "一般":
+        if session_name not in ("一般", "盤後"):
             continue
         c_month = str(item.get("ContractMonth(Week)", "")).strip()
         if not c_month or "/" in c_month:
@@ -335,22 +378,24 @@ def fetch_taifex_openapi_latest(
         if not trade_date:
             continue
 
-        contract_rows.append(
-            {
-                "trade_date": trade_date,
-                "contract": contract,
-                "contract_month": c_month,
-                "open": _parse_float(item.get("Open")),
-                "high": _parse_float(item.get("High")),
-                "low": _parse_float(item.get("Low")),
-                "close": _parse_float(item.get("Last")),
-                "settle": _parse_float(item.get("SettlementPrice")),
-                "volume": _parse_int(item.get("Volume")),
-                "oi": _parse_int(item.get("OpenInterest")),
-            }
-        )
+        row_obj = {
+            "trade_date": trade_date,
+            "contract": contract,
+            "contract_month": c_month,
+            "open": _parse_float(item.get("Open")),
+            "high": _parse_float(item.get("High")),
+            "low": _parse_float(item.get("Low")),
+            "close": _parse_float(item.get("Last")),
+            "settle": _parse_float(item.get("SettlementPrice")),
+            "volume": _parse_int(item.get("Volume")),
+            "oi": _parse_int(item.get("OpenInterest")),
+        }
+        if session_name == "一般":
+            contract_rows.append(row_obj)
+        else:
+            night_rows.append(row_obj)
 
-    daily_rows = _aggregate_contracts_to_daily(contract_rows)
+    daily_rows = _aggregate_contracts_to_daily(contract_rows, night_rows=night_rows)
     return contract_rows, daily_rows
 
 
@@ -361,9 +406,10 @@ def fetch_taifex_daily_futures(
     session: requests.Session | None = None,
     sleep_sec: float = 1.0,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Fetch historical TAIFEX daily futures market report via dlFutDataDown."""
+    """Fetch historical TAIFEX daily futures market report (both 一般 & 盤後) via dlFutDataDown."""
     sess = session or build_session()
     contract_rows: list[dict[str, object]] = []
+    night_rows: list[dict[str, object]] = []
     chunks = _date_chunks(start_dt, end_dt, max_days=28)
 
     total_calls = len(chunks) * len(contracts)
@@ -388,7 +434,8 @@ def fetch_taifex_daily_futures(
                         for k, v in raw_row.items()
                         if k is not None
                     }
-                    if row.get("交易時段", "") != "一般":
+                    session_name = row.get("交易時段", "")
+                    if session_name not in ("一般", "盤後"):
                         continue
                     contract = row.get("契約", "")
                     if contract != cid:
@@ -399,25 +446,115 @@ def fetch_taifex_daily_futures(
                     trade_date = _norm_slash_date(row.get("交易日期", ""))
                     if not trade_date:
                         continue
-                    contract_rows.append(
-                        {
-                            "trade_date": trade_date,
-                            "contract": contract,
-                            "contract_month": c_month,
-                            "open": _parse_float(row.get("開盤價")),
-                            "high": _parse_float(row.get("最高價")),
-                            "low": _parse_float(row.get("最低價")),
-                            "close": _parse_float(row.get("收盤價")),
-                            "settle": _parse_float(row.get("結算價")),
-                            "volume": _parse_int(row.get("成交量")),
-                            "oi": _parse_int(row.get("未沖銷契約數")),
-                        }
-                    )
+                    row_obj = {
+                        "trade_date": trade_date,
+                        "contract": contract,
+                        "contract_month": c_month,
+                        "open": _parse_float(row.get("開盤價")),
+                        "high": _parse_float(row.get("最高價")),
+                        "low": _parse_float(row.get("最低價")),
+                        "close": _parse_float(row.get("收盤價")),
+                        "settle": _parse_float(row.get("結算價")),
+                        "volume": _parse_int(row.get("成交量")),
+                        "oi": _parse_int(row.get("未沖銷契約數")),
+                    }
+                    if session_name == "一般":
+                        contract_rows.append(row_obj)
+                    else:
+                        night_rows.append(row_obj)
             if call_idx < total_calls and sleep_sec > 0:
                 time.sleep(sleep_sec)
 
-    daily_rows = _aggregate_contracts_to_daily(contract_rows)
+    daily_rows = _aggregate_contracts_to_daily(contract_rows, night_rows=night_rows)
     return contract_rows, daily_rows
+
+
+def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[str, object]:
+    """
+    Fetch real-time TX front-month quotes for BOTH Day session (一般 MarketType=0)
+    and Night session (盤後 MarketType=1) from TAIFEX official MIS API.
+    """
+    sess = session or build_session()
+    mis_headers = {
+        **DEFAULT_HEADERS,
+        "Content-Type": "application/json;charset=UTF-8",
+        "Referer": "https://mis.taifex.com.tw/futures/",
+    }
+
+    def _query_session(market_type: str) -> dict[str, object] | None:
+        try:
+            resp = sess.post(
+                TAIFEX_MIS_QUOTE_URL,
+                headers=mis_headers,
+                json={
+                    "MarketType": market_type,
+                    "SymbolType": "F",
+                    "KindID": "1",
+                    "CID": "TXF",
+                    "ExpireMonth": "",
+                    "RowSize": "全部",
+                    "PageNo": "",
+                    "SortColumn": "",
+                    "AscDesc": "A",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            qlist = resp.json().get("RtData", {}).get("QuoteList", [])
+            # Pick first real futures contract (skip TXF-S / TXF-P spot row and spread rows)
+            for item in qlist:
+                sid = str(item.get("SymbolID", "")).strip()
+                cname = str(item.get("DispCName", "")).strip()
+                if not sid or sid.endswith("-S") or sid.endswith("-P") or "/" in cname:
+                    continue
+                last_px = _parse_float(item.get("CLastPrice"))
+                if last_px is None:
+                    continue
+                raw_time = str(item.get("CTime", "")).strip()
+                fmt_time = f"{raw_time[:2]}:{raw_time[2:4]}:{raw_time[4:6]}" if len(raw_time) == 6 else raw_time
+                return {
+                    "symbol_id": sid,
+                    "name": cname,
+                    "last": last_px,
+                    "open": _parse_float(item.get("COpenPrice")),
+                    "high": _parse_float(item.get("CHighPrice")),
+                    "low": _parse_float(item.get("CLowPrice")),
+                    "ref": _parse_float(item.get("CRefPrice")),
+                    "diff": _parse_float(item.get("CDiff")) or 0.0,
+                    "diff_pct": _parse_float(item.get("CDiffRate")) or 0.0,
+                    "volume": _parse_int(item.get("CTotalVolume")),
+                    "time": fmt_time,
+                }
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    day_q = _query_session("0")
+    night_q = _query_session("1")
+
+    # Determine which session is most recent based on Taipei clock (night: 15:00~05:00, day: 08:45~14:59)
+    now_tw_hour = (datetime.utcnow().hour + 8) % 24
+    is_night_hours = now_tw_hour >= 15 or now_tw_hour < 8
+    active = None
+    active_label = ""
+    if is_night_hours and night_q:
+        active = night_q
+        active_label = "🌙 盤後夜盤即時"
+    elif day_q:
+        active = day_q
+        active_label = "☀️ 一般日盤即時"
+    elif night_q:
+        active = night_q
+        active_label = "🌙 盤後夜盤最新"
+
+    return {
+        "ok": active is not None,
+        "active_label": active_label,
+        "active": active,
+        "day": day_q,
+        "night": night_q,
+        "fetched_at": datetime.now().strftime("%H:%M:%S"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -716,8 +853,11 @@ def sync_market_data(
         stats["errors"].append(f"OpenAPI warning: {exc}")
 
     existing_fut_dates = get_existing_dates("taifex_fut_daily", db_path=db_path)
+    existing_full_dates = get_existing_dates("taifex_fut_daily", where_clause="all_open IS NOT NULL", db_path=db_path)
     need_full_fut = (
         len([d for d in existing_fut_dates if start_date.isoformat() <= d <= end_date.isoformat()])
+        < target_trading_days
+        or len([d for d in existing_full_dates if start_date.isoformat() <= d <= end_date.isoformat()])
         < target_trading_days
     )
     if need_full_fut or not existing_fut_dates:

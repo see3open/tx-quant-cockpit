@@ -47,21 +47,22 @@ def format_daily_report(master_df) -> str:
         foreign_oi_3d_chg=row.get("foreign_oi_3d_chg"),
     )
 
-    mg_bal = _fmt(row.get("margin_balance_billion"), ",.2f", "待公布(20:00後)")
+    mg_bal = _fmt(row.get("margin_balance_billion"), ",.2f", "待公布")
     mg_chg = _fmt(row.get("margin_change_billion"), "+.2f", "-")
     mg_5d = _fmt(row.get("margin_5d_chg_pct"), "+.2f", "-")
+    mg_date_note = f" (截至{row.get('margin_as_of_date')})" if row.get("margin_is_pending") else ""
 
     lines = [
         f"📊 TX Quant Cockpit 日報 ({row['trade_date']})",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"• 台指期近月 ({row['front_month']})：{_fmt(row['front_close'], ',.0f')} | 次月 ({row['next_month']})：{_fmt(row['next_close'], ',.0f')}",
+        f"• 台指期全 ({row['front_month']})：開 {_fmt(row.get('all_open'), ',.0f')} / 高 {_fmt(row.get('all_high'), ',.0f')} / 低 {_fmt(row.get('all_low'), ',.0f')} / 收 {_fmt(row['front_close'], ',.0f')} (全量 {int(row.get('all_volume') or 0):,})",
         f"• 加權指數：{_fmt(row['taiex_close'])} | 正逆價差：{_fmt(row['basis_pts'], '+.2f')} 點",
         f"• 外資大台淨未平倉：{int(row['net_oi']):+,} 口 (單日 {int(row['net_oi_change']):+,} / 近3日 {_fmt(row.get('foreign_oi_3d_chg'), '+,.0f')})",
         f"• 外資成本(收盤加權)：{_fmt(row['avg_cost_close'])} (緩衝 {_fmt(row['buffer_pts_close'], '+.1f')} 點 | 未實現 {_fmt(row['unrealized_billion_close'], '+.2f')} 億)",
         f"• 外資成本(真實VWAP)：{_fmt(row['avg_cost_vwap'])} (緩衝 {_fmt(row['buffer_pts_vwap'], '+.1f')} 點 | 未實現 {_fmt(row['unrealized_billion_vwap'], '+.2f')} 億)",
         f"• 微台(TMF)散戶多空比：{_fmt(row['tmf_retail_ratio_pct'], '+.2f')}% ({int(row['tmf_retail_net_oi']):+,} 口 / 總OI {int(row['tmf_total_oi']):,})",
         f"• 小台(MTX)散戶多空比：{_fmt(row['mtx_retail_ratio_pct'], '+.2f')}% ({int(row['mtx_retail_net_oi']):+,} 口 / 總OI {int(row['mtx_total_oi']):,})",
-        f"• 融資餘額：{mg_bal} 億元 (單日 {mg_chg} 億 | 近5日 {mg_5d}%)",
+        f"• 融資餘額{mg_date_note}：{mg_bal} 億元 (單日 {mg_chg} 億 | 近5日清洗 {mg_5d}%)",
         f"• 左側抄底安全評分：{ev['score_total']:.1f} / 100【{ev['signal_label']}】",
     ]
     return "\n".join(lines)
@@ -119,7 +120,7 @@ def main() -> int:
             print("[AI 戰報略過] 未設定 GEMINI_API_KEY。")
         else:
             try:
-                print(f"[Gemini] 使用 {args.ai_model} + Google Search 產生當日 AI 盤後戰報...")
+                print(f"[Gemini] 優先使用 {DEFAULT_GEMINI_MODEL} + 即時美股/新聞/台指夜盤 產生當日 AI 盤後戰報...")
                 latest = master.iloc[-1]
                 ev = evaluate_dip_safety_row(
                     bias_pct=latest.get("taiex_bias_20d_pct"),
@@ -131,8 +132,6 @@ def main() -> int:
                     master,
                     ev,
                     api_key=api_key,
-                    model=args.ai_model,
-                    enable_google_search=True,
                 )
                 save_ai_brief(
                     trade_date=ai_res["trade_date"],

@@ -209,6 +209,28 @@ def calc_foreign_cost_dual(
         }
     )
 
+    for col, fallback in (
+        ("night_open", "front_open"),
+        ("night_high", "front_high"),
+        ("night_low", "front_low"),
+        ("night_close", "front_close"),
+        ("all_open", "front_open"),
+        ("all_high", "front_high"),
+        ("all_low", "front_low"),
+        ("all_close", "front_close"),
+    ):
+        if col not in merged.columns:
+            merged[col] = merged[fallback]
+        elif col.startswith("all_"):
+            merged[col] = merged[col].fillna(merged[fallback])
+
+    if "night_volume" not in merged.columns:
+        merged["night_volume"] = 0
+    if "all_volume" not in merged.columns:
+        merged["all_volume"] = merged["front_volume"]
+    else:
+        merged["all_volume"] = merged["all_volume"].fillna(merged["front_volume"]).astype(int)
+
     out = merged[
         [
             "trade_date",
@@ -220,6 +242,16 @@ def calc_foreign_cost_dual(
             "front_settle",
             "front_volume",
             "front_oi",
+            "night_open",
+            "night_high",
+            "night_low",
+            "night_close",
+            "night_volume",
+            "all_open",
+            "all_high",
+            "all_low",
+            "all_close",
+            "all_volume",
             "next_month",
             "next_close",
             "next_settle",
@@ -240,6 +272,8 @@ def calc_foreign_cost_dual(
             "vwap_price",
         ]
     ].copy()
+    out["all_range_pts"] = (out["all_high"] - out["all_low"]).round(1)
+    out["night_range_pts"] = (out["night_high"] - out["night_low"]).round(1)
 
     out["long_vwap"] = out["long_vwap"].round(2)
     out["short_vwap"] = out["short_vwap"].round(2)
@@ -343,16 +377,16 @@ def calc_retail_long_short_ratio(
 def _score_bias_20d(bias_pct: float | None) -> tuple[float, str]:
     """Factor 1 (0~30 pts): TAIEX negative bias vs 20MA."""
     if bias_pct is None or np.isnan(bias_pct):
-        return 10.0, "均線資料不足（中性基準）"
+        return 10.0, "月線資料尚在累積（給予中性基準分）"
     if bias_pct <= -8.0:
-        return 30.0, f"負乖離 {bias_pct:+.2f}%，達深度超跌區（滿分）"
+        return 30.0, f"大盤跌離月線 {bias_pct:+.2f}%（白話：跌得非常深，隨時容易出現超跌反彈・滿分）"
     if bias_pct < 0.0:
         pts = 5.0 + (-bias_pct / 8.0) * 25.0
-        return round(pts, 1), f"負乖離 {bias_pct:+.2f}%，具備超跌反彈緩衝"
+        return round(pts, 1), f"大盤低於月線 {bias_pct:+.2f}%（白話：短線跌深，開始有超跌緩衝空間）"
     if bias_pct <= 5.0:
         pts = max(0.0, 5.0 - bias_pct)
-        return round(pts, 1), f"正乖離 {bias_pct:+.2f}%，尚未進入左側超跌區"
-    return 0.0, f"正乖離 {bias_pct:+.2f}% 偏高，追價風險大"
+        return round(pts, 1), f"大盤高於月線 {bias_pct:+.2f}%（白話：位階不低，不算撿便宜超跌區）"
+    return 0.0, f"大盤高於月線 {bias_pct:+.2f}%（白話：短線漲多過熱，追高風險大）"
 
 
 def _score_margin_5d(margin_5d_pct: float | None) -> tuple[float, str]:
@@ -360,14 +394,14 @@ def _score_margin_5d(margin_5d_pct: float | None) -> tuple[float, str]:
     if margin_5d_pct is None or np.isnan(margin_5d_pct):
         return 8.0, "融資近 5 日資料不足（中性基準）"
     if margin_5d_pct <= -6.0:
-        return 25.0, f"近 5 日融資大減 {margin_5d_pct:+.2f}%，浮額徹底清洗（滿分）"
+        return 25.0, f"近 5 日融資大減 {margin_5d_pct:+.2f}%（白話：借錢買股的散戶已大幅斷頭出場，籌碼極乾淨・滿分）"
     if margin_5d_pct < 0.0:
         pts = 5.0 + (-margin_5d_pct / 6.0) * 20.0
-        return round(pts, 1), f"近 5 日融資縮減 {margin_5d_pct:+.2f}%，籌碼逐步沉澱"
+        return round(pts, 1), f"近 5 日融資減少 {margin_5d_pct:+.2f}%（白話：散戶槓桿正在慢慢瘦身，籌碼逐步沉澱）"
     if margin_5d_pct <= 3.0:
         pts = max(0.0, 5.0 * (1.0 - margin_5d_pct / 3.0))
-        return round(pts, 1), f"近 5 日融資反增 {margin_5d_pct:+.2f}%，散戶槓桿尚未退場"
-    return 0.0, f"近 5 日融資急增 {margin_5d_pct:+.2f}%，斷頭風險未解除"
+        return round(pts, 1), f"近 5 日融資反增 {margin_5d_pct:+.2f}%（白話：散戶還在借錢硬扛進場，還沒洗乾淨）"
+    return 0.0, f"近 5 日融資急增 {margin_5d_pct:+.2f}%（白話：槓桿籌碼過重，小心連鎖斷頭賣壓）"
 
 
 def _score_tmf_retail(tmf_ratio_pct: float | None) -> tuple[float, str]:
@@ -376,15 +410,15 @@ def _score_tmf_retail(tmf_ratio_pct: float | None) -> tuple[float, str]:
         return 12.0, "微台散戶多空比資料不足（中性基準）"
     if tmf_ratio_pct > 40.0:
         pts = max(0.0, 5.0 - (tmf_ratio_pct - 40.0) * 0.5)
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% > 40%（過熱接刀區・大幅扣分）"
+        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% > +40%（白話：散戶瘋狂逢低接刀做多，容易再殺一段・扣分）"
     if tmf_ratio_pct > 20.0:
         pts = 5.0 + ((40.0 - tmf_ratio_pct) / 20.0) * 7.0
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%，散戶仍偏多搶反彈"
+        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%（白話：散戶仍偏多搶反彈，籌碼偏凌亂）"
     if tmf_ratio_pct >= 0.0:
         pts = 12.0 + ((20.0 - tmf_ratio_pct) / 20.0) * 6.0
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%，已脫離過熱區"
+        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%（白話：散戶熱度降溫，脫離危險接刀區）"
     pts = min(25.0, 18.0 + (-tmf_ratio_pct / 20.0) * 7.0)
-    return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% < 0%（散戶翻空・反指標加分）"
+    return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% < 0%（白話：散戶嚇到翻空停損，反指標亮綠燈・加分）"
 
 
 def _score_foreign_3d(foreign_oi_3d_chg: float | None) -> tuple[float, str]:
@@ -392,14 +426,14 @@ def _score_foreign_3d(foreign_oi_3d_chg: float | None) -> tuple[float, str]:
     if foreign_oi_3d_chg is None or np.isnan(foreign_oi_3d_chg):
         return 10.0, "外資近 3 日淨單變化不足（中性基準）"
     if foreign_oi_3d_chg >= 10_000:
-        return 20.0, f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口（空單明顯撤退・滿分）"
+        return 20.0, f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口（白話：外資大舉撤退空單，下跌壓力明顯減輕・滿分）"
     if foreign_oi_3d_chg > 0:
         pts = 10.0 + (foreign_oi_3d_chg / 10_000.0) * 10.0
-        return round(pts, 1), f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口，空方力道減緩"
+        return round(pts, 1), f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口（白話：外資開始小幅收斂空單，空方力道緩和）"
     if foreign_oi_3d_chg > -10_000:
         pts = max(0.0, 10.0 + (foreign_oi_3d_chg / 10_000.0) * 10.0)
-        return round(pts, 1), f"外資近 3 日續加空 {foreign_oi_3d_chg:+,.0f} 口，空方未歇"
-    return 0.0, f"外資近 3 日大舉加空 {foreign_oi_3d_chg:+,.0f} 口，趨勢偏空警戒"
+        return round(pts, 1), f"外資近 3 日續加空 {foreign_oi_3d_chg:+,.0f} 口（白話：外資還在補空單壓盤，尚未認輸）"
+    return 0.0, f"外資近 3 日猛加空 {foreign_oi_3d_chg:+,.0f} 口（白話：外資火力全開壓盤，切勿硬接）"
 
 
 def classify_safety_score(score: float) -> tuple[str, str]:
@@ -584,18 +618,23 @@ def calc_pyramid_risk(
             return "🟡 低於原始保證金警戒", "#FACC15"
         return "🟢 安全", "#00D4AA"
 
-    # Stress test table: simulate gap-down of 800 / 1500 / 2400 / 3500 points from avg entry price
+    # Direction-aware adverse stress test:
+    # Long position -> simulate gap-down (-800/-1500/-2400/-3500)
+    # Short position -> simulate adverse gap-up squeeze (+800/+1500/+2400/+3500)
+    adverse_sign = -1.0 if net_exposure_per_pt >= 0 else 1.0
     stress_rows: list[dict[str, Any]] = []
-    for drop_pts in stress_drops:
-        sim_price = avg_entry_price - float(drop_pts)
+    for move_pts in stress_drops:
+        signed_move = adverse_sign * float(move_pts)
+        sim_price = avg_entry_price + signed_move
         pnl = sum(x["exposure_per_pt"] * (sim_price - x["price"]) for x in valid_legs)
         equity = account_capital + pnl
         risk_pct = (equity / total_initial_margin) * 100.0 if total_initial_margin > 0 else float("inf")
         status_label, status_color = _risk_badge(equity, risk_pct)
         margin_deficit = max(0.0, total_initial_margin - equity) if equity < total_maintenance_margin else 0.0
+        move_str = f"{signed_move:+,.0f}"
         stress_rows.append(
             {
-                "跳空跌幅(點)": f"-{drop_pts:,}",
+                "跳空衝擊(點)": move_str,
                 "模擬指數點位": round(sim_price, 1),
                 "試算損益(元)": round(pnl, 0),
                 "試算權益數(元)": round(equity, 0),
@@ -722,10 +761,16 @@ def build_master_cockpit_frame(
         )
 
     # Join TWSE margin balance (融資餘額億元 & 近 5 日清洗幅度)
+    # Note: TWSE MI_MARGN publishes around 20:30~21:15 CST each evening.
+    # Keep raw values for exact daily charts, AND forward-fill onto pending latest day with clear as_of date
+    # so Dip Safety Score & KPIs NEVER display "N/A / 資料不足" between 15:40 and 21:15!
     if not margin_daily.empty:
         mg = margin_daily.sort_values("trade_date", ascending=True).copy()
-        mg["margin_balance_billion"] = (mg["margin_balance_k"] / 1e5).round(2)
-        mg["margin_change_billion"] = (mg["margin_change_k"] / 1e5).round(2)
+        mg["margin_as_of_date"] = mg["trade_date"]
+        mg["margin_balance_billion_raw"] = (mg["margin_balance_k"] / 1e5).round(2)
+        mg["margin_change_billion_raw"] = (mg["margin_change_k"] / 1e5).round(2)
+        mg["margin_balance_billion"] = mg["margin_balance_billion_raw"]
+        mg["margin_change_billion"] = mg["margin_change_billion_raw"]
         mg["margin_5d_chg_pct"] = (
             (mg["margin_balance_k"] - mg["margin_balance_k"].shift(5))
             / mg["margin_balance_k"].shift(5)
@@ -739,6 +784,9 @@ def build_master_cockpit_frame(
             mg[
                 [
                     "trade_date",
+                    "margin_as_of_date",
+                    "margin_balance_billion_raw",
+                    "margin_change_billion_raw",
                     "margin_balance_billion",
                     "margin_change_billion",
                     "margin_5d_chg_pct",
@@ -749,8 +797,26 @@ def build_master_cockpit_frame(
             on="trade_date",
             how="left",
         )
+        master["margin_is_pending"] = master["margin_balance_billion_raw"].isna()
+        for fcol in (
+            "margin_as_of_date",
+            "margin_balance_billion",
+            "margin_change_billion",
+            "margin_5d_chg_pct",
+            "margin_5d_chg_billion",
+        ):
+            master[fcol] = master[fcol].ffill()
     else:
-        for col in ("margin_balance_billion", "margin_change_billion", "margin_5d_chg_pct", "margin_5d_chg_billion"):
+        master["margin_is_pending"] = True
+        master["margin_as_of_date"] = None
+        for col in (
+            "margin_balance_billion_raw",
+            "margin_change_billion_raw",
+            "margin_balance_billion",
+            "margin_change_billion",
+            "margin_5d_chg_pct",
+            "margin_5d_chg_billion",
+        ):
             master[col] = np.nan
 
     # Ensure chronological sort (foreign_oi_3d_chg already computed on full history in calc_foreign_cost_dual)

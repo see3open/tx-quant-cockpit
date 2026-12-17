@@ -54,7 +54,8 @@ def main() -> int:
         columns={"trade_date": "date", "front_close": "close"}
     )
     ref_cost = calc_foreign_cost(check_df, price_col="close", multiplier=200)
-    assert float(ref_cost.iloc[-1]["avg_cost"]) == float(row_target["avg_cost_close"]), "Version A cost mismatch!"
+    ref_target = ref_cost[ref_cost["date"] == TARGET_DATE].iloc[0]
+    assert float(ref_target["avg_cost"]) == float(row_target["avg_cost_close"]), "Version A cost mismatch!"
 
     print(f"\n[檢查 3] {TARGET_DATE} 量化核心指標核對：")
     print(f"  • 台指近月 ({row_target['front_month']}) 收盤：{row_target['front_close']:,.0f} | 次月 ({row_target['next_month']}) 收盤：{row_target['next_close']:,.0f}")

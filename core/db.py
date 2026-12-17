@@ -92,6 +92,16 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> Path:
                 next_oi INTEGER NOT NULL DEFAULT 0,
                 total_volume INTEGER NOT NULL DEFAULT 0,
                 total_oi INTEGER NOT NULL DEFAULT 0,
+                night_open REAL,
+                night_high REAL,
+                night_low REAL,
+                night_close REAL,
+                night_volume INTEGER NOT NULL DEFAULT 0,
+                all_open REAL,
+                all_high REAL,
+                all_low REAL,
+                all_close REAL,
+                all_volume INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (trade_date, contract)
             );
 
@@ -160,6 +170,23 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> Path:
             );
             """
         )
+        # Smooth schema migration for existing taifex.db files: add TX Full (night+day) columns if absent
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(taifex_fut_daily)").fetchall()}
+        migrations = [
+            ("night_open", "REAL"),
+            ("night_high", "REAL"),
+            ("night_low", "REAL"),
+            ("night_close", "REAL"),
+            ("night_volume", "INTEGER NOT NULL DEFAULT 0"),
+            ("all_open", "REAL"),
+            ("all_high", "REAL"),
+            ("all_low", "REAL"),
+            ("all_close", "REAL"),
+            ("all_volume", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE taifex_fut_daily ADD COLUMN {col_name} {col_def};")
     return path
 
 
@@ -242,6 +269,16 @@ def upsert_taifex_fut_daily(rows: Iterable[Mapping[str, object]], db_path: str |
         "next_oi",
         "total_volume",
         "total_oi",
+        "night_open",
+        "night_high",
+        "night_low",
+        "night_close",
+        "night_volume",
+        "all_open",
+        "all_high",
+        "all_low",
+        "all_close",
+        "all_volume",
     ]
     return _upsert_rows(db_path, "taifex_fut_daily", cols, rows)
 
