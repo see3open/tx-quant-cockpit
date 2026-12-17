@@ -292,18 +292,16 @@ def render_kpi_card(
         else ""
     )
     plain_html = f'<div class="kpi-plain">💡 {plain_text}</div>' if plain_text else ""
-    st.markdown(
-        f"""
-        <div class="kpi-card">
-            <div class="kpi-label">{label}</div>
-            <div class="kpi-value" style="color:{value_color};">{value}</div>
-            <div class="kpi-sub">{sub_html}</div>
-            {badge_html}
-            {plain_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
+    html = (
+        f'<div class="kpi-card">'
+        f'<div class="kpi-label">{label}</div>'
+        f'<div class="kpi-value" style="color:{value_color};">{value}</div>'
+        f'<div class="kpi-sub">{sub_html}</div>'
+        f"{badge_html}"
+        f"{plain_html}"
+        f"</div>"
     )
+    st.markdown(html, unsafe_allow_html=True)
 
 
 def apply_quant_layout(fig: go.Figure, height: int = 520, title: str = "") -> go.Figure:
