@@ -1,36 +1,19 @@
-"""Core quantitative analytics engine for TX Quant Cockpit."""
+"""Core quantitative analytics engine for TX Quant Cockpit.
+
+Includes:
+1. Foreign TX dual holding cost lines (Close-weighted vs TAIFEX real VWAP).
+2. MTX & TMF retail long/short counter-indicators.
+3. Foreign TXO Options CALL & PUT dual-axis (Contracts vs Value) divergence analytics.
+4. Top-10 Large Traders (Specific vs Non-Specific Institutional) near/far month tracking.
+5. Left-side dip safety score (0~100) + Unified Long vs Short Market Stance Engine (-100 ~ +100).
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
-
-# 2026/12 TAIFEX official margin parameters (editable in UI)
-DEFAULT_MARGIN_SPECS: dict[str, dict[str, float]] = {
-    "TX": {
-        "name": "臺股期貨 (大台 TX)",
-        "multiplier": 200.0,
-        "initial_margin": 701_000.0,
-        "maintenance_margin": 538_000.0,
-    },
-    "MTX": {
-        "name": "小型臺指 (小台 MTX)",
-        "multiplier": 50.0,
-        "initial_margin": 175_250.0,
-        "maintenance_margin": 134_500.0,
-    },
-    "TMF": {
-        "name": "微型臺指 (微台 TMF)",
-        "multiplier": 10.0,
-        "initial_margin": 35_050.0,
-        "maintenance_margin": 26_900.0,
-    },
-}
-
-DEFAULT_STRESS_DROPS: tuple[int, ...] = (800, 1500, 2400, 3500)
 
 
 # ---------------------------------------------------------------------------
@@ -63,22 +46,17 @@ def calc_foreign_cost(
         if prev_oi == 0:
             avg_cost = px if curr_oi != 0 else 0.0
         elif (prev_oi > 0 and curr_oi > 0) or (prev_oi < 0 and curr_oi < 0):
-            # 方向不變：判斷是「同向加碼」還是「減碼回補」
             if abs(curr_oi) > abs(prev_oi):
-                # 同向加碼 -> 重新加權平均成本
                 avg_cost = (abs(prev_oi) * avg_cost + abs(delta) * px) / abs(curr_oi)
             elif abs(curr_oi) < abs(prev_oi):
-                # 減碼回補 -> 成本不變，認列已實現損益
                 closed_qty = abs(prev_oi) - abs(curr_oi)
                 direction = 1 if prev_oi > 0 else -1
                 realized_pnl += direction * (px - avg_cost) * closed_qty * multiplier
         else:
-            # 多空翻轉：舊部位全數平倉認列損益，新部位以當日價重置成本
             direction = 1 if prev_oi > 0 else -1
             realized_pnl += direction * (px - avg_cost) * abs(prev_oi) * multiplier
             avg_cost = px if curr_oi != 0 else 0.0
 
-        # 未實現損益：多單 (現價-成本)，空單 (成本-現價)
         unrealized_pnl = (close_px - avg_cost) * curr_oi * multiplier
         prev_oi = curr_oi
 
@@ -110,9 +88,7 @@ def calc_foreign_cost_dual(
 ) -> pd.DataFrame:
     """
     Compute both Version A (Close-weighted) and Version B (TAIFEX real VWAP-weighted)
-    foreign institutional TX holding cost curves.
-    If cost_start_date is provided (YYYY-MM-DD), moving weighted cost accumulation starts
-    from that trading date (useful for comparing 60-day vs current-contract cycle cost).
+    foreign institutional TX holding cost curves, preserving TX Full (night+day) OHLCV.
     """
     if inst_fut_df.empty or fut_daily_df.empty:
         return pd.DataFrame()
@@ -133,7 +109,7 @@ def calc_foreign_cost_dual(
     if merged.empty:
         return pd.DataFrame()
 
-    # Pre-compute true 1-day and 3-day net OI changes on full history before any cost-window slicing
+    # Pre-compute true 1-day and 3-day net OI changes on full history before cost-window slicing
     merged["net_oi_change"] = (merged["net_oi"] - merged["net_oi"].shift(1).fillna(merged["net_oi"])).astype(int)
     merged["foreign_oi_3d_chg"] = merged["net_oi"] - merged["net_oi"].shift(3)
 
@@ -145,7 +121,6 @@ def calc_foreign_cost_dual(
     merged["date"] = merged["trade_date"]
     merged["close"] = merged["front_close"].astype(float)
 
-    # Real TAIFEX VWAP = 交易契約金額(千元) * 1000 / (交易口數 * 乘數)
     long_vol = merged["long_trade_vol"].astype(float)
     short_vol = merged["short_trade_vol"].astype(float)
     long_val = merged["long_trade_val"].astype(float)
@@ -162,8 +137,6 @@ def calc_foreign_cost_dual(
         tot_vol > 0, ((long_val + short_val) * 1000.0) / (tot_vol * multiplier), merged["close"]
     )
 
-    # Select directional VWAP for each day's net position change:
-    # Net buy / initial long -> long_vwap; net sell / initial short -> short_vwap
     prev_oi_series = merged["net_oi"].shift(1).fillna(0)
     delta_oi = merged["net_oi"] - prev_oi_series
 
@@ -181,7 +154,6 @@ def calc_foreign_cost_dual(
         vwap_prices.append(round(float(px), 2))
     merged["vwap_price"] = vwap_prices
 
-    # Version A: Close-weighted cost
     res_a = calc_foreign_cost(
         merged[["date", "net_oi", "close"]],
         price_col="close",
@@ -195,7 +167,6 @@ def calc_foreign_cost_dual(
         }
     )
 
-    # Version B: Real TAIFEX VWAP-weighted cost
     res_b = calc_foreign_cost(
         merged[["date", "net_oi", "close", "vwap_price"]],
         price_col="vwap_price",
@@ -274,7 +245,6 @@ def calc_foreign_cost_dual(
     ].copy()
     out["all_range_pts"] = (out["all_high"] - out["all_low"]).round(1)
     out["night_range_pts"] = (out["night_high"] - out["night_low"]).round(1)
-
     out["long_vwap"] = out["long_vwap"].round(2)
     out["short_vwap"] = out["short_vwap"].round(2)
     out["combined_vwap"] = out["combined_vwap"].round(2)
@@ -371,304 +341,443 @@ def calc_retail_long_short_ratio(
 
 
 # ---------------------------------------------------------------------------
-# 3. 左側抄底安全評分（0 ~ 100 分）
+# 3. 外資選擇權買賣權（CALL / PUT 口數 × 金額背離分析）
 # ---------------------------------------------------------------------------
 
-def _score_bias_20d(bias_pct: float | None) -> tuple[float, str]:
-    """Factor 1 (0~30 pts): TAIEX negative bias vs 20MA."""
-    if bias_pct is None or np.isnan(bias_pct):
-        return 10.0, "月線資料尚在累積（給予中性基準分）"
-    if bias_pct <= -8.0:
-        return 30.0, f"大盤跌離月線 {bias_pct:+.2f}%（白話：跌得非常深，隨時容易出現超跌反彈・滿分）"
-    if bias_pct < 0.0:
-        pts = 5.0 + (-bias_pct / 8.0) * 25.0
-        return round(pts, 1), f"大盤低於月線 {bias_pct:+.2f}%（白話：短線跌深，開始有超跌緩衝空間）"
-    if bias_pct <= 5.0:
-        pts = max(0.0, 5.0 - bias_pct)
-        return round(pts, 1), f"大盤高於月線 {bias_pct:+.2f}%（白話：位階不低，不算撿便宜超跌區）"
-    return 0.0, f"大盤高於月線 {bias_pct:+.2f}%（白話：短線漲多過熱，追高風險大）"
+def calc_foreign_options_metrics(inst_opt_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Analyze Foreign Institutional TXO CALL & PUT contracts AND contract values (億元).
+    Specifically detects the classic institutional divergence:
+      - PUT Net OI < 0 (looks like Short Put / SP bullish floor)
+      - YET PUT Net OI Value flips > 0 (buying expensive ATM Puts while selling cheap OTM Puts)
+      - AND/OR single-day surge in Put Buy OI (大買賣權避險) -> Support loosening warning!
+    """
+    if inst_opt_df.empty:
+        return pd.DataFrame()
+
+    fopt = inst_opt_df[inst_opt_df["investor_code"] == "foreign"].copy()
+    if fopt.empty:
+        return pd.DataFrame()
+
+    calls = (
+        fopt[fopt["option_type"] == "CALL"]
+        .sort_values("trade_date")
+        .reset_index(drop=True)
+    )
+    puts = (
+        fopt[fopt["option_type"] == "PUT"]
+        .sort_values("trade_date")
+        .reset_index(drop=True)
+    )
+
+    def _prep(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
+        out = pd.DataFrame({"trade_date": df["trade_date"]})
+        out[f"{prefix}_buy_oi"] = df["buy_oi"].astype(int)
+        out[f"{prefix}_sell_oi"] = df["sell_oi"].astype(int)
+        out[f"{prefix}_net_oi"] = df["net_oi"].astype(int)
+        out[f"{prefix}_net_oi_chg"] = df["net_oi"].diff().fillna(0).astype(int)
+        out[f"{prefix}_buy_oi_chg"] = df["buy_oi"].diff().fillna(0).astype(int)
+        out[f"{prefix}_sell_oi_chg"] = df["sell_oi"].diff().fillna(0).astype(int)
+        # TAIFEX net_oi_val is in 千元 -> divide by 1e5 to convert to 億元
+        out[f"{prefix}_buy_val_b"] = (df["buy_oi_val"] / 1e5).round(2)
+        out[f"{prefix}_sell_val_b"] = (df["sell_oi_val"] / 1e5).round(2)
+        out[f"{prefix}_net_val_b"] = (df["net_oi_val"] / 1e5).round(2)
+        out[f"{prefix}_net_val_chg_b"] = out[f"{prefix}_net_val_b"].diff().fillna(0.0).round(2)
+        out[f"{prefix}_net_trade_vol"] = df["net_trade_vol"].astype(int)
+        out[f"{prefix}_net_trade_val_b"] = (df["net_trade_val"] / 1e5).round(2)
+        return out
+
+    c_df = _prep(calls, "call") if not calls.empty else pd.DataFrame(columns=["trade_date"])
+    p_df = _prep(puts, "put") if not puts.empty else pd.DataFrame(columns=["trade_date"])
+
+    opt = pd.merge(c_df, p_df, on="trade_date", how="outer").sort_values("trade_date").reset_index(drop=True)
+    if opt.empty:
+        return opt
+
+    # Consecutive net Short Put (SP) streak days (put_net_oi < 0)
+    sp_streaks: list[int] = []
+    streak = 0
+    for v in opt.get("put_net_oi", pd.Series(dtype=float)):
+        if pd.notna(v) and v < 0:
+            streak += 1
+        else:
+            streak = 0
+        sp_streaks.append(streak)
+    opt["put_sp_streak"] = sp_streaks
+
+    # Divergence & hedge flags
+    opt["put_sp_val_flip"] = (opt["put_net_oi"] < 0) & (opt["put_net_val_b"] > 0)
+    opt["put_hedge_surge"] = opt["put_buy_oi_chg"] >= 4500
+    opt["call_val_retreat"] = (opt["call_net_oi"] > 0) & (
+        (opt["call_net_val_b"] < 0) | (opt["call_net_val_chg_b"] <= -3.0)
+    )
+    # Net bullish options value (億元): Buy Call (+) minus Buy Put (+); Short Put negative val adds bullish (+)
+    opt["opt_net_bull_val_b"] = (opt["call_net_val_b"] - opt["put_net_val_b"]).round(2)
+
+    return opt
 
 
-def _score_margin_5d(margin_5d_pct: float | None) -> tuple[float, str]:
-    """Factor 2 (0~25 pts): 5-day margin balance flush magnitude."""
-    if margin_5d_pct is None or np.isnan(margin_5d_pct):
-        return 8.0, "融資近 5 日資料不足（中性基準）"
-    if margin_5d_pct <= -6.0:
-        return 25.0, f"近 5 日融資大減 {margin_5d_pct:+.2f}%（白話：借錢買股的散戶已大幅斷頭出場，籌碼極乾淨・滿分）"
-    if margin_5d_pct < 0.0:
-        pts = 5.0 + (-margin_5d_pct / 6.0) * 20.0
-        return round(pts, 1), f"近 5 日融資減少 {margin_5d_pct:+.2f}%（白話：散戶槓桿正在慢慢瘦身，籌碼逐步沉澱）"
-    if margin_5d_pct <= 3.0:
-        pts = max(0.0, 5.0 * (1.0 - margin_5d_pct / 3.0))
-        return round(pts, 1), f"近 5 日融資反增 {margin_5d_pct:+.2f}%（白話：散戶還在借錢硬扛進場，還沒洗乾淨）"
-    return 0.0, f"近 5 日融資急增 {margin_5d_pct:+.2f}%（白話：槓桿籌碼過重，小心連鎖斷頭賣壓）"
+def build_options_diagnostic(row: Mapping[str, Any], prev_row: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build crisp plain-language diagnostics for Foreign Options CALL/PUT (mirroring Image 1 & 2 logic)."""
+    put_oi = row.get("put_net_oi")
+    put_oi_chg = row.get("put_net_oi_chg")
+    put_val = row.get("put_net_val_b")
+    put_val_prev = prev_row.get("put_net_val_b") if prev_row is not None else None
+    put_buy_chg = row.get("put_buy_oi_chg")
+    sp_streak = int(row.get("put_sp_streak") or 0)
 
+    call_oi = row.get("call_net_oi")
+    call_oi_chg = row.get("call_net_oi_chg")
+    call_val = row.get("call_net_val_b")
+    call_val_chg = row.get("call_net_val_chg_b")
 
-def _score_tmf_retail(tmf_ratio_pct: float | None) -> tuple[float, str]:
-    """Factor 3 (0~25 pts): TMF retail L/S ratio (>40% penalty, <0% bonus)."""
-    if tmf_ratio_pct is None or np.isnan(tmf_ratio_pct):
-        return 12.0, "微台散戶多空比資料不足（中性基準）"
-    if tmf_ratio_pct > 40.0:
-        pts = max(0.0, 5.0 - (tmf_ratio_pct - 40.0) * 0.5)
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% > +40%（白話：散戶瘋狂逢低接刀做多，容易再殺一段・扣分）"
-    if tmf_ratio_pct > 20.0:
-        pts = 5.0 + ((40.0 - tmf_ratio_pct) / 20.0) * 7.0
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%（白話：散戶仍偏多搶反彈，籌碼偏凌亂）"
-    if tmf_ratio_pct >= 0.0:
-        pts = 12.0 + ((20.0 - tmf_ratio_pct) / 20.0) * 6.0
-        return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}%（白話：散戶熱度降溫，脫離危險接刀區）"
-    pts = min(25.0, 18.0 + (-tmf_ratio_pct / 20.0) * 7.0)
-    return round(pts, 1), f"微台散戶多空比 {tmf_ratio_pct:+.2f}% < 0%（白話：散戶嚇到翻空停損，反指標亮綠燈・加分）"
+    if pd.isna(put_oi) or pd.isna(call_oi):
+        return {
+            "available": False,
+            "headline": "選擇權籌碼尚未同步",
+            "severity": "neutral",
+            "bullets": ["請點擊左側「🔄 一鍵增量更新」補齊期交所三大法人選擇權買賣權日報。"],
+        }
 
+    put_oi_i = int(put_oi)
+    put_oi_chg_i = int(put_oi_chg or 0)
+    put_val_f = float(put_val or 0.0)
+    put_buy_chg_i = int(put_buy_chg or 0)
+    call_oi_i = int(call_oi)
+    call_oi_chg_i = int(call_oi_chg or 0)
+    call_val_f = float(call_val or 0.0)
+    call_val_chg_f = float(call_val_chg or 0.0)
 
-def _score_foreign_3d(foreign_oi_3d_chg: float | None) -> tuple[float, str]:
-    """Factor 4 (0~20 pts): 3-day change in foreign TX net OI (positive = covering shorts)."""
-    if foreign_oi_3d_chg is None or np.isnan(foreign_oi_3d_chg):
-        return 10.0, "外資近 3 日淨單變化不足（中性基準）"
-    if foreign_oi_3d_chg >= 10_000:
-        return 20.0, f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口（白話：外資大舉撤退空單，下跌壓力明顯減輕・滿分）"
-    if foreign_oi_3d_chg > 0:
-        pts = 10.0 + (foreign_oi_3d_chg / 10_000.0) * 10.0
-        return round(pts, 1), f"外資近 3 日回補 {foreign_oi_3d_chg:+,.0f} 口（白話：外資開始小幅收斂空單，空方力道緩和）"
-    if foreign_oi_3d_chg > -10_000:
-        pts = max(0.0, 10.0 + (foreign_oi_3d_chg / 10_000.0) * 10.0)
-        return round(pts, 1), f"外資近 3 日續加空 {foreign_oi_3d_chg:+,.0f} 口（白話：外資還在補空單壓盤，尚未認輸）"
-    return 0.0, f"外資近 3 日猛加空 {foreign_oi_3d_chg:+,.0f} 口（白話：外資火力全開壓盤，切勿硬接）"
+    bullets: list[str] = []
+    severity = "neutral"
 
+    # 1. Put contracts bullet (SP streak & momentum)
+    if put_oi_i < 0:
+        if sp_streak >= 2:
+            pace = "加碼放緩" if -300 <= put_oi_chg_i <= 0 else ("持續加碼賣 Put" if put_oi_chg_i < -300 else "開始回補減碼")
+            bullets.append(
+                f"📌 **賣權口數**：連 {sp_streak} 天淨賣 Put（SP `{put_oi_i:+,}` 口），單日變化 `{put_oi_chg_i:+,}` 口（{pace}）。"
+            )
+        else:
+            bullets.append(f"📌 **賣權口數**：轉為淨賣 Put（SP `{put_oi_i:+,}` 口，單日 `{put_oi_chg_i:+,}` 口），初見下檔收租動作。")
+    else:
+        bullets.append(
+            f"📌 **賣權口數**：外資淨買進賣權（BP `{put_oi_i:+,}` 口，單日 `{put_oi_chg_i:+,}` 口），直接押注下檔防禦或看跌。"
+        )
 
-def classify_safety_score(score: float) -> tuple[str, str]:
-    """Map 0~100 dip safety score to label and theme color."""
-    if score >= 75:
-        return "左側高勝率佈局區", "#00D4AA"
-    if score >= 55:
-        return "可分批試單觀察區", "#38BDF8"
-    if score >= 35:
-        return "謹慎觀望・等待清洗", "#F59E0B"
-    return "高風險・切勿盲目接刀", "#FF4D6D"
+    # 2. Put value divergence bullet (the core Image 1 insight!)
+    prev_val_txt = f"（前日 `{float(put_val_prev):+.2f}` 億）" if put_val_prev is not None and pd.notna(put_val_prev) else ""
+    if put_oi_i < 0 and put_val_f > 0:
+        severity = "warning"
+        headline = "⚠️ 外資賣 Put 金額翻正・SP 承壓（留意支撐鬆動）"
+        bullets.append(
+            f"🔥 **口數 vs 金額背離**：口數看似淨賣 Put（`{put_oi_i:+,}` 口），但賣權淨金額卻翻正達 **`{put_val_f:+.2f}` 億**{prev_val_txt}！"
+            "白話：外資是「賣便宜價外 Put＋買昂貴價平 Put 避險」，SP 部位承壓、下方支撐正在鬆動。"
+        )
+    elif put_oi_i < 0 and put_val_f <= -0.5:
+        severity = "bullish"
+        headline = "🟢 外資真金白銀賣 Put 守底（下檔有撐）"
+        bullets.append(
+            f"💰 **賣權金額確認**：賣權淨金額 **`{put_val_f:+.2f}` 億**{prev_val_txt} 與口數同向為負，代表外資真心賣 Put 築底、沒有翻正承壓現象。"
+        )
+    elif put_oi_i > 0 and put_val_f > 0:
+        severity = "bearish"
+        headline = "🔴 外資口數與金額同步買 Put（明確避險看空）"
+        bullets.append(
+            f"💰 **賣權金額確認**：賣權淨金額 **`{put_val_f:+.2f}` 億**{prev_val_txt}，口數與資金同步作多賣權，下檔防禦／看空力道強。"
+        )
+    else:
+        headline = "🟡 外資賣權部位中性震盪"
+        bullets.append(f"💰 **賣權金額**：賣權淨金額 `{put_val_f:+.2f}` 億{prev_val_txt}，尚未出現劇烈失衡。")
 
+    # 3. Single-day Put Buy OI surge alert (e.g. +9,329 contracts on 12/22!)
+    if put_buy_chg_i >= 4500:
+        severity = "warning" if severity != "bearish" else "bearish"
+        bullets.append(
+            f"🚨 **避險急買警訊**：外資單日大舉買進賣權未平倉 **`+{put_buy_chg_i:,}` 口**避險，顯示大資金對短線急殺仍有戒心，切勿輕信表面 SP 口數！"
+        )
+    elif put_buy_chg_i <= -4500:
+        bullets.append(f"✅ **避險退潮**：外資單日大減買進賣權 `{put_buy_chg_i:,}` 口，恐慌避險需求明顯降溫。")
 
-def evaluate_dip_safety_row(
-    bias_pct: float | None,
-    margin_5d_pct: float | None,
-    tmf_ratio_pct: float | None,
-    foreign_oi_3d_chg: float | None,
-) -> dict[str, Any]:
-    """Compute 0~100 left-side dip safety score and structured 4-factor breakdown."""
-    s_bias, desc_bias = _score_bias_20d(bias_pct)
-    s_margin, desc_margin = _score_margin_5d(margin_5d_pct)
-    s_retail, desc_retail = _score_tmf_retail(tmf_ratio_pct)
-    s_foreign, desc_foreign = _score_foreign_3d(foreign_oi_3d_chg)
-
-    total = round(float(np.clip(s_bias + s_margin + s_retail + s_foreign, 0.0, 100.0)), 1)
-    label, color = classify_safety_score(total)
+    # 4. Call contracts & value check
+    if call_oi_i > 0 and call_val_f > 0:
+        if call_val_chg_f <= -3.0:
+            bullets.append(
+                f"📉 **買權 (CALL) 動能縮水**：雖仍持有淨買 Call `{call_oi_i:+,}` 口（單日 `{call_oi_chg_i:+,}`），但買權淨金額單日大縮 **`{call_val_chg_f:+.2f}` 億**至 `{call_val_f:+.2f}` 億，多方追價力道減弱。"
+            )
+        else:
+            bullets.append(
+                f"📈 **買權 (CALL) 支撐**：外資淨買 Call `{call_oi_i:+,}` 口（單日 `{call_oi_chg_i:+,}`），淨金額 **`{call_val_f:+.2f}` 億**（變化 `{call_val_chg_f:+.2f}` 億），仍留有向上攻擊籌碼。"
+            )
+    elif call_oi_i > 0 and call_val_f <= 0:
+        severity = "bearish" if severity != "warning" else "warning"
+        bullets.append(
+            f"⚠️ **買權假多真壓**：CALL 淨口數雖為 `{call_oi_i:+,}` 口，但淨金額卻是 **`{call_val_f:+.2f}` 億**（實為賣價平 Call 壓天花板、買價外樂透），上方壓力沉重！"
+        )
+    else:
+        severity = "bearish"
+        bullets.append(
+            f"🔴 **買權壓天花板**：外資淨賣 Call `{call_oi_i:+,}` 口（金額 `{call_val_f:+.2f}` 億），積極在上檔封蓋壓盤。"
+        )
 
     return {
-        "score_total": total,
-        "signal_label": label,
-        "signal_color": color,
-        "score_bias": s_bias,
-        "score_margin": s_margin,
-        "score_retail": s_retail,
-        "score_foreign": s_foreign,
-        "breakdown": [
-            {
-                "factor": "大盤 20MA 負乖離率",
-                "raw_value": f"{bias_pct:+.2f}%" if bias_pct is not None and not np.isnan(bias_pct) else "N/A",
-                "score": s_bias,
-                "max_score": 30,
-                "note": desc_bias,
-            },
-            {
-                "factor": "融資餘額近 5 日清洗幅度",
-                "raw_value": f"{margin_5d_pct:+.2f}%" if margin_5d_pct is not None and not np.isnan(margin_5d_pct) else "N/A",
-                "score": s_margin,
-                "max_score": 25,
-                "note": desc_margin,
-            },
-            {
-                "factor": "微台 (TMF) 散戶多空比",
-                "raw_value": f"{tmf_ratio_pct:+.2f}%" if tmf_ratio_pct is not None and not np.isnan(tmf_ratio_pct) else "N/A",
-                "score": s_retail,
-                "max_score": 25,
-                "note": desc_retail,
-            },
-            {
-                "factor": "外資淨空單近 3 日回補",
-                "raw_value": (
-                    f"{foreign_oi_3d_chg:+,.0f} 口"
-                    if foreign_oi_3d_chg is not None and not np.isnan(foreign_oi_3d_chg)
-                    else "N/A"
-                ),
-                "score": s_foreign,
-                "max_score": 20,
-                "note": desc_foreign,
-            },
-        ],
+        "available": True,
+        "headline": headline,
+        "severity": severity,
+        "bullets": bullets,
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. 金字塔分批建倉與爆倉壓力測試計算機
+# 4. 統一多空決策引擎：「現在這階段適合做多還是做空？」 (-100 ~ +100)
 # ---------------------------------------------------------------------------
 
-def _normalize_direction(direction: Any) -> int:
-    s = str(direction).strip().upper()
-    if s in ("多", "做多", "LONG", "BUY", "L", "1", "+1"):
-        return 1
-    if s in ("空", "做空", "SHORT", "SELL", "S", "-1"):
-        return -1
-    raise ValueError(f"Unsupported direction: {direction}")
-
-
-def calc_pyramid_risk(
-    account_capital: float,
-    orders: Sequence[Mapping[str, Any]],
-    margin_specs: Mapping[str, Mapping[str, float]] | None = None,
-    reference_price: float | None = None,
-    stress_drops: Sequence[int] = DEFAULT_STRESS_DROPS,
+def evaluate_market_stance(
+    master_df: pd.DataFrame,
+    live_tx_quote: Mapping[str, Any] | None = None,
+    macro_bundle: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Calculate pyramid entry weighted average, notional exposure, leverage,
-    after-hours margin call point (Equity < Maintenance Margin),
-    intraday forced liquidation point (Risk Ratio < 25%), and stress test table.
+    Synthesize all 6 official pillars into a single unambiguous Long vs Short verdict (-100 ~ +100):
+      1. 外資大台期貨趨勢與成本 (-22 ~ +22)
+      2. 外資選擇權買賣權 CALL/PUT（口數×金額背離 + 避險急買） (-25 ~ +25)
+      3. 台指期十大交易人（特定法人近月） (-13 ~ +13)
+      4. 散戶反指標（微台＋小台多空比） (-15 ~ +15)
+      5. 現貨法人、月線乖離與融資清洗 (-13 ~ +13)
+      6. 即時台指夜盤＋美股費半／台積電 ADR 連動 (-12 ~ +12)
     """
-    specs = margin_specs or DEFAULT_MARGIN_SPECS
-    valid_legs: list[dict[str, Any]] = []
+    if master_df.empty:
+        return {
+            "score": 0.0,
+            "action": "觀望",
+            "verdict_title": "尚無資料",
+            "verdict_color": "#94A3B8",
+            "summary_plain": "請先同步官方資料。",
+            "pillars": [],
+            "bull_reasons": [],
+            "bear_reasons": [],
+            "options_diag": {"available": False, "headline": "", "severity": "neutral", "bullets": []},
+        }
 
-    for leg in orders:
-        qty = int(round(float(leg.get("qty", 0) or 0)))
-        price = float(leg.get("price", 0) or 0)
-        if qty <= 0 or price <= 0:
-            continue
-        contract = str(leg.get("contract", "TMF")).strip().upper()
-        if contract not in specs:
-            raise ValueError(f"Unknown contract: {contract}")
-        sign = _normalize_direction(leg.get("direction", "多"))
-        spec = specs[contract]
-        mult = float(spec["multiplier"])
-        init_m = float(spec["initial_margin"])
-        maint_m = float(spec["maintenance_margin"])
-        valid_legs.append(
-            {
-                "contract": contract,
-                "price": price,
-                "qty": qty,
-                "sign": sign,
-                "direction_label": "多" if sign > 0 else "空",
-                "multiplier": mult,
-                "initial_margin": init_m * qty,
-                "maintenance_margin": maint_m * qty,
-                "notional": price * qty * mult,
-                "exposure_per_pt": sign * qty * mult,
-                "gross_per_pt": qty * mult,
-            }
-        )
+    row = master_df.iloc[-1]
+    prev_row = master_df.iloc[-2] if len(master_df) >= 2 else None
+    bull_reasons: list[str] = []
+    bear_reasons: list[str] = []
 
-    if not valid_legs:
-        return {"valid": False, "error": "請至少輸入一筆有效的掛單（點位 > 0 且口數 > 0）。"}
+    # --- Pillar 1: 外資大台期貨趨勢與成本 (-22 ~ +22) ---
+    net_oi = int(row["net_oi"])
+    oi_3d = float(row.get("foreign_oi_3d_chg")) if pd.notna(row.get("foreign_oi_3d_chg")) else 0.0
+    buf_vwap = float(row.get("buffer_pts_vwap")) if pd.notna(row.get("buffer_pts_vwap")) else 0.0
 
-    total_qty = sum(x["qty"] for x in valid_legs)
-    net_exposure_per_pt = sum(x["exposure_per_pt"] for x in valid_legs)
-    gross_exposure_per_pt = sum(x["gross_per_pt"] for x in valid_legs)
-    total_notional = sum(x["notional"] for x in valid_legs)
-    total_initial_margin = sum(x["initial_margin"] for x in valid_legs)
-    total_maintenance_margin = sum(x["maintenance_margin"] for x in valid_legs)
+    p1 = 0.0
+    # Level of net OI (-14 ~ +14)
+    p1 += float(np.clip(net_oi / 60000.0 * 14.0, -14.0, 14.0))
+    # 3-day momentum (-8 ~ +8)
+    p1 += float(np.clip(oi_3d / 12000.0 * 8.0, -8.0, 8.0))
+    p1 = round(float(np.clip(p1, -22.0, 22.0)), 1)
 
-    weighted_signed_sum = sum(x["price"] * x["exposure_per_pt"] for x in valid_legs)
-    weighted_gross_sum = sum(x["price"] * x["gross_per_pt"] for x in valid_legs)
+    if net_oi <= -60000:
+        bear_reasons.append(f"外資大台淨空單高達 {net_oi:,} 口（距離 VWAP 成本仍有 {buf_vwap:+,.0f} 點獲利緩衝），空方架構穩固")
+    elif net_oi < 0 and oi_3d >= 5000:
+        bull_reasons.append(f"外資近 3 日回補大台空單 {oi_3d:+,.0f} 口，短線空壓減輕")
+    elif net_oi > 0:
+        bull_reasons.append(f"外資大台淨多單 {net_oi:+,} 口，期貨主力站多方")
+    if oi_3d <= -5000:
+        bear_reasons.append(f"外資近 3 日持續加空大台 {oi_3d:+,.0f} 口，壓盤意願仍高")
 
-    if net_exposure_per_pt != 0:
-        avg_entry_price = weighted_signed_sum / net_exposure_per_pt
-    else:
-        avg_entry_price = weighted_gross_sum / gross_exposure_per_pt
-
-    actual_leverage = (total_notional / account_capital) if account_capital > 0 else float("inf")
-
-    # Margin call: E(P) = E0 + net_exposure * (P - avg_entry) = total_maintenance_margin
-    # Liquidation: E(P) = 0.25 * total_initial_margin
-    if net_exposure_per_pt != 0:
-        margin_call_price = avg_entry_price - (account_capital - total_maintenance_margin) / net_exposure_per_pt
-        liquidation_price = avg_entry_price - (account_capital - 0.25 * total_initial_margin) / net_exposure_per_pt
-        pts_to_margin_call = abs(avg_entry_price - margin_call_price)
-        pts_to_liquidation = abs(avg_entry_price - liquidation_price)
-    else:
-        margin_call_price = None
-        liquidation_price = None
-        pts_to_margin_call = None
-        pts_to_liquidation = None
-
-    initial_risk_ratio_pct = (
-        (account_capital / total_initial_margin) * 100.0 if total_initial_margin > 0 else float("inf")
-    )
-    can_open_all = account_capital >= total_initial_margin
-
-    ref_px = float(reference_price) if reference_price is not None else float(avg_entry_price)
-    pnl_at_ref = sum(x["exposure_per_pt"] * (ref_px - x["price"]) for x in valid_legs)
-    equity_at_ref = account_capital + pnl_at_ref
-    risk_ratio_at_ref = (
-        (equity_at_ref / total_initial_margin) * 100.0 if total_initial_margin > 0 else float("inf")
+    p1_note = (
+        f"淨未平倉 {net_oi:+,} 口（近3日 {oi_3d:+,.0f}），"
+        + ("外資重兵壓空、軋空難度高" if net_oi < -50000 else ("外資微幅偏空" if net_oi < 0 else "外資偏多控盤"))
     )
 
-    def _risk_badge(equity: float, risk_pct: float) -> tuple[str, str]:
-        if risk_pct < 25.0:
-            return "🔴 盤中強制砍倉 (<25%)", "#FF4D6D"
-        if equity < total_maintenance_margin:
-            return "🟠 盤後保證金追繳", "#FB923C"
-        if risk_pct < 100.0:
-            return "🟡 低於原始保證金警戒", "#FACC15"
-        return "🟢 安全", "#00D4AA"
+    # --- Pillar 2: 外資選擇權買賣權 CALL/PUT 口數×金額背離 (-25 ~ +25) ---
+    opt_diag = build_options_diagnostic(row, prev_row)
+    p2 = 0.0
+    if opt_diag["available"]:
+        call_oi = int(row["call_net_oi"])
+        call_val = float(row["call_net_val_b"])
+        call_val_chg = float(row.get("call_net_val_chg_b") or 0.0)
+        put_oi = int(row["put_net_oi"])
+        put_val = float(row["put_net_val_b"])
+        put_buy_chg = int(row.get("put_buy_oi_chg") or 0)
 
-    # Direction-aware adverse stress test:
-    # Long position -> simulate gap-down (-800/-1500/-2400/-3500)
-    # Short position -> simulate adverse gap-up squeeze (+800/+1500/+2400/+3500)
-    adverse_sign = -1.0 if net_exposure_per_pt >= 0 else 1.0
-    stress_rows: list[dict[str, Any]] = []
-    for move_pts in stress_drops:
-        signed_move = adverse_sign * float(move_pts)
-        sim_price = avg_entry_price + signed_move
-        pnl = sum(x["exposure_per_pt"] * (sim_price - x["price"]) for x in valid_legs)
-        equity = account_capital + pnl
-        risk_pct = (equity / total_initial_margin) * 100.0 if total_initial_margin > 0 else float("inf")
-        status_label, status_color = _risk_badge(equity, risk_pct)
-        margin_deficit = max(0.0, total_initial_margin - equity) if equity < total_maintenance_margin else 0.0
-        move_str = f"{signed_move:+,.0f}"
-        stress_rows.append(
-            {
-                "跳空衝擊(點)": move_str,
-                "模擬指數點位": round(sim_price, 1),
-                "試算損益(元)": round(pnl, 0),
-                "試算權益數(元)": round(equity, 0),
-                "風險指標(%)": round(risk_pct, 2),
-                "需補繳金額(元)": round(margin_deficit, 0),
-                "風控燈號": status_label,
-                "_color": status_color,
-            }
-        )
+        # CALL contribution (-10 ~ +10)
+        if call_val > 0 and call_oi > 0:
+            p2 += min(10.0, 3.0 + call_val * 0.45)
+            if call_val_chg <= -3.0:
+                p2 -= min(6.0, abs(call_val_chg) * 0.8)
+                bear_reasons.append(f"外資買權 (CALL) 淨金額單日驟縮 {call_val_chg:+.2f} 億，追價多頭撤退")
+            else:
+                bull_reasons.append(f"外資買權 (CALL) 淨買 {call_oi:+,} 口、金額 {call_val:+.2f} 億，仍保有上攻籌碼")
+        elif call_oi > 0 and call_val <= 0:
+            p2 -= 7.0
+            bear_reasons.append(f"外資 CALL 口數正 ({call_oi:+,}) 但金額負 ({call_val:+.2f} 億)，實為賣價平 Call 壓天花板")
+        else:
+            p2 -= min(10.0, 4.0 + abs(call_val) * 0.6)
+            bear_reasons.append(f"外資淨賣買權 (SC {call_oi:+,} 口 / {call_val:+.2f} 億)，上檔封蓋壓力大")
 
-    net_direction = "淨多單" if net_exposure_per_pt > 0 else ("淨空單" if net_exposure_per_pt < 0 else "完全鎖倉")
+        # PUT contribution (-15 ~ +15) — core Image 1 divergence logic!
+        if put_oi < 0 and put_val > 0:
+            # Classic SP Value Flip Trap! (e.g. 12/22: -2,852 contracts, +0.45B value)
+            p2 -= min(11.0, 6.0 + put_val * 4.0)
+            bear_reasons.append(
+                f"⚠️ 外資賣 Put 金額翻正（口數 {put_oi:+,} 口但金額 {put_val:+.2f} 億），SP 部位承壓、下方支撐鬆動！"
+            )
+        elif put_oi < 0 and put_val <= -0.3:
+            # Genuine Short Put bullish floor
+            p2 += min(12.0, 4.0 + abs(put_val) * 3.0)
+            bull_reasons.append(f"外資真金白銀賣 Put（SP {put_oi:+,} 口 / 金額 {put_val:+.2f} 億），下檔支撐明確")
+        elif put_oi > 0 and put_val > 0:
+            # Genuine Buy Put bearish attack
+            p2 -= min(14.0, 5.0 + put_val * 3.5)
+            bear_reasons.append(f"外資同步大買 Put（BP {put_oi:+,} 口 / {put_val:+.2f} 億），明確看空避險")
+
+        # Single-day Put Buy OI surge alert (e.g. +9,329 contracts!)
+        if put_buy_chg >= 4500:
+            p2 -= min(8.0, 3.0 + (put_buy_chg - 4500) / 1500.0)
+            bear_reasons.append(f"🚨 外資單日急買賣權未平倉 +{put_buy_chg:,} 口避險，提防急殺測試支撐")
+        elif put_buy_chg <= -4500:
+            p2 += 4.0
+            bull_reasons.append(f"外資單日大減賣權避險 {put_buy_chg:,} 口，恐慌情緒降溫")
+
+        p2 = round(float(np.clip(p2, -25.0, 25.0)), 1)
+        p2_note = opt_diag["headline"]
+    else:
+        p2_note = "選擇權資料尚未載入"
+
+    # --- Pillar 3: 台指期十大交易人（特定法人近月） (-13 ~ +13) ---
+    spec_near = row.get("spec_near_net")
+    spec_near_chg = row.get("spec_near_chg")
+    p3 = 0.0
+    if pd.notna(spec_near):
+        sn = int(spec_near)
+        snc = int(spec_near_chg or 0)
+        p3 += float(np.clip(sn / 15000.0 * 9.0, -9.0, 9.0))
+        p3 += float(np.clip(snc / 3000.0 * 4.0, -4.0, 4.0))
+        p3 = round(float(np.clip(p3, -13.0, 13.0)), 1)
+        if sn >= 5000 and snc >= 0:
+            bull_reasons.append(f"十大特定法人近月維持淨多單 {sn:+,} 口（日增 {snc:+,}），內外資大戶仍有撐盤部位")
+        elif sn >= 3000 and snc < -1000:
+            bear_reasons.append(f"十大特定法人近月雖為淨多 {sn:+,} 口，但單日減碼 {snc:+,} 口，多單鬆動")
+        elif sn < -3000:
+            bear_reasons.append(f"十大特定法人近月轉為淨空單 {sn:+,} 口，大戶偏空表態")
+        p3_note = f"特定法人近月 {sn:+,} 口（日變動 {snc:+,}）｜前十大合計 {int(row.get('top10_near_net') or 0):+,} 口"
+    else:
+        p3_note = "十大交易人資料尚未載入"
+
+    # --- Pillar 4: 散戶反指標（微台 TMF + 小台 MTX 多空比） (-15 ~ +15) ---
+    tmf_r = float(row["tmf_retail_ratio_pct"]) if pd.notna(row.get("tmf_retail_ratio_pct")) else 0.0
+    mtx_r = float(row["mtx_retail_ratio_pct"]) if pd.notna(row.get("mtx_retail_ratio_pct")) else 0.0
+    # Retail is counter-indicator: positive retail ratio -> bearish (-), negative retail ratio -> bullish (+)
+    combo_retail = tmf_r * 0.65 + mtx_r * 0.35
+    p4 = round(float(np.clip(-combo_retail / 35.0 * 15.0, -15.0, 15.0)), 1)
+    if tmf_r > 35:
+        bear_reasons.append(f"微台散戶多空比達 {tmf_r:+.1f}%（過熱接刀），反指標不利做多")
+    elif tmf_r < -5:
+        bull_reasons.append(f"微台散戶翻空至 {tmf_r:+.1f}%，散戶反指標亮起偏多買訊")
+    p4_note = f"微台 {tmf_r:+.1f}% / 小台 {mtx_r:+.1f}%（" + (
+        "散戶偏多接刀・不利多方" if combo_retail > 15 else ("散戶翻空・有利反彈" if combo_retail < -5 else "散戶籌碼中性")
+    ) + "）"
+
+    # --- Pillar 5: 現貨法人、月線位階與融資清洗 (-13 ~ +13) ---
+    spot_f = float(row["spot_foreign_net_b"]) if pd.notna(row.get("spot_foreign_net_b")) else 0.0
+    bias_20 = float(row["taiex_bias_20d_pct"]) if pd.notna(row.get("taiex_bias_20d_pct")) else 0.0
+    mg_5d = float(row["margin_5d_chg_pct"]) if pd.notna(row.get("margin_5d_chg_pct")) else 0.0
+
+    p5 = 0.0
+    # Foreign spot flow (-7 ~ +7)
+    p5 += float(np.clip(spot_f / 200.0 * 7.0, -7.0, 7.0))
+    # Trend vs 20MA (-3 ~ +3): above 20MA trend bullish; deep oversold <-7% gets mild bounce credit
+    if bias_20 >= 0:
+        p5 += min(3.0, bias_20 * 0.6)
+    elif bias_20 <= -7.0:
+        p5 += 2.0  # Extreme oversold bounce buffer
+    else:
+        p5 += max(-3.0, bias_20 * 0.5)
+    # Margin 5d flush (-3 ~ +3): heavy flush helps bottoming; rising margin in downtrend hurts
+    if mg_5d <= -3.0:
+        p5 += min(3.0, abs(mg_5d) * 0.5)
+    elif mg_5d > 1.5:
+        p5 -= min(3.0, mg_5d * 0.6)
+    p5 = round(float(np.clip(p5, -13.0, 13.0)), 1)
+
+    if spot_f <= -100:
+        bear_reasons.append(f"外資現貨大幅提款賣超 {spot_f:+.1f} 億元，權值股承壓")
+    elif spot_f >= 100:
+        bull_reasons.append(f"外資現貨大舉回補買超 {spot_f:+.1f} 億元，推升大盤動能")
+    p5_note = f"外資現貨 {spot_f:+.1f} 億｜月線乖離 {bias_20:+.1f}%｜融資5日 {mg_5d:+.2f}%"
+
+    # --- Pillar 6: 即時台指夜盤＋美股費半／台積電 ADR (-12 ~ +12) ---
+    p6 = 0.0
+    p6_parts: list[str] = []
+    if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
+        act = live_tx_quote["active"]
+        diff_pct = float(act.get("diff_pct") or 0.0)
+        p6 += float(np.clip(diff_pct / 1.5 * 6.0, -6.0, 6.0))
+        p6_parts.append(f"{live_tx_quote.get('active_label', '即時')} {float(act.get('diff') or 0):+.0f}點({diff_pct:+.2f}%)")
+        if diff_pct >= 0.7:
+            bull_reasons.append(f"期交所即時報價強漲 {float(act.get('diff') or 0):+.0f} 點（{diff_pct:+.2f}%），短線動能偏多")
+        elif diff_pct <= -0.7:
+            bear_reasons.append(f"期交所即時報價走弱 {float(act.get('diff') or 0):+.0f} 點（{diff_pct:+.2f}%），短線賣壓延續")
+
+    if macro_bundle and macro_bundle.get("quotes"):
+        qmap = {q["symbol"]: q for q in macro_bundle["quotes"] if q.get("ok")}
+        sox_chg = float(qmap["^SOX"]["change_pct"]) if "^SOX" in qmap and qmap["^SOX"].get("change_pct") is not None else 0.0
+        tsm_chg = float(qmap["TSM"]["change_pct"]) if "TSM" in qmap and qmap["TSM"].get("change_pct") is not None else 0.0
+        us_avg = sox_chg * 0.5 + tsm_chg * 0.5
+        p6 += float(np.clip(us_avg / 2.0 * 6.0, -6.0, 6.0))
+        if "^SOX" in qmap or "TSM" in qmap:
+            p6_parts.append(f"費半 {sox_chg:+.2f}% / TSM {tsm_chg:+.2f}%")
+    p6 = round(float(np.clip(p6, -12.0, 12.0)), 1)
+    p6_note = " ｜ ".join(p6_parts) if p6_parts else "即時美股／夜盤載入中"
+
+    total_score = round(float(np.clip(p1 + p2 + p3 + p4 + p5 + p6, -100.0, 100.0)), 1)
+
+    if total_score >= 30:
+        action = "適合做多"
+        verdict_title = "📈 現階段結論：適合做多（多方優勢明確）"
+        verdict_color = "#FF5370"
+        summary_plain = "期貨、選擇權與國際盤多方訊號共振，外資偏多且下檔支撐穩固，順勢以拉回找買點為主。"
+    elif total_score >= 12:
+        action = "偏多操作"
+        verdict_title = "📈 現階段結論：偏多操作（低接為主、不追高）"
+        verdict_color = "#FB7185"
+        summary_plain = "整體籌碼略偏多方，但仍有部分壓力因子未完全消除，建議逢回測支撐分批偏多，避免急漲追高。"
+    elif total_score > -12:
+        action = "區間觀望"
+        verdict_title = "⏸️ 現階段結論：區間震盪・觀望為主（多空互打）"
+        verdict_color = "#F59E0B"
+        summary_plain = "多空訊號分歧（例如大戶多單與外資空單／選擇權避險互相拉扯），此時硬押單邊容易兩面巴臉，建議等突破或跌破再順勢出手。"
+    elif total_score > -30:
+        action = "偏空操作"
+        verdict_title = "📉 現階段結論：偏空操作（逢反彈偏空・切勿盲目接刀）"
+        verdict_color = "#00D4AA"
+        summary_plain = "空方籌碼佔優（包含外資大台空單或選擇權避險訊號），反彈容易遇到上檔壓盤，操作以反彈偏空或空手觀望為宜，不要輕易接刀做多。"
+    else:
+        action = "適合做空"
+        verdict_title = "📉 現階段結論：適合做空（空方強勢控盤・嚴防急殺）"
+        verdict_color = "#10B981"
+        summary_plain = "期貨、選擇權買賣權與現貨資金全面偏空，外資空單架構完整且避險升溫，順勢以逢反彈做空為主，嚴禁逆勢抄底。"
+
+    pillars = [
+        {"name": "外資大台期貨趨勢與成本", "score": p1, "max_abs": 22, "note": p1_note},
+        {"name": "外資選擇權買賣權（CALL/PUT 口數×金額）", "score": p2, "max_abs": 25, "note": p2_note},
+        {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 13, "note": p3_note},
+        {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 15, "note": p4_note},
+        {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 13, "note": p5_note},
+        {"name": "即時台指夜盤＋美股費半／TSM ADR", "score": p6, "max_abs": 12, "note": p6_note},
+    ]
 
     return {
-        "valid": True,
-        "legs": valid_legs,
-        "total_qty": total_qty,
-        "net_direction": net_direction,
-        "net_exposure_per_pt": round(net_exposure_per_pt, 2),
-        "avg_entry_price": round(avg_entry_price, 2),
-        "total_notional": round(total_notional, 0),
-        "actual_leverage": round(actual_leverage, 2),
-        "total_initial_margin": round(total_initial_margin, 0),
-        "total_maintenance_margin": round(total_maintenance_margin, 0),
-        "can_open_all": can_open_all,
-        "initial_risk_ratio_pct": round(initial_risk_ratio_pct, 2),
-        "margin_call_price": round(margin_call_price, 1) if margin_call_price is not None else None,
-        "liquidation_price": round(liquidation_price, 1) if liquidation_price is not None else None,
-        "pts_to_margin_call": round(pts_to_margin_call, 1) if pts_to_margin_call is not None else None,
-        "pts_to_liquidation": round(pts_to_liquidation, 1) if pts_to_liquidation is not None else None,
-        "reference_price": round(ref_px, 2),
-        "pnl_at_ref": round(pnl_at_ref, 0),
-        "equity_at_ref": round(equity_at_ref, 0),
-        "risk_ratio_at_ref": round(risk_ratio_at_ref, 2),
-        "stress_df": pd.DataFrame(stress_rows),
+        "score": total_score,
+        "action": action,
+        "verdict_title": verdict_title,
+        "verdict_color": verdict_color,
+        "summary_plain": summary_plain,
+        "pillars": pillars,
+        "bull_reasons": bull_reasons[:5],
+        "bear_reasons": bear_reasons[:5],
+        "options_diag": opt_diag,
     }
 
 
@@ -681,11 +790,13 @@ def build_master_cockpit_frame(
     cost_start_date: str | None = None,
 ) -> pd.DataFrame:
     """
-    Combine TAIFEX institutional futures, TX/MTX/TMF daily quotes, TWSE TAIEX spot,
-    TWSE institutional spot, TWSE margin balances, foreign dual cost lines,
-    retail long/short ratios, and left-side dip safety score into a single daily DataFrame.
+    Combine TAIFEX institutional futures, TX/MTX/TMF daily quotes (Full & Day),
+    Foreign TXO Options CALL/PUT, Top-10 Large Traders, TWSE TAIEX spot,
+    TWSE institutional spot, and TWSE margin balances into one daily DataFrame.
     """
     inst_fut = dataset.get("inst_fut", pd.DataFrame())
+    inst_opt = dataset.get("inst_opt", pd.DataFrame())
+    large_traders = dataset.get("large_traders", pd.DataFrame())
     fut_daily = dataset.get("fut_daily", pd.DataFrame())
     spot_daily = dataset.get("spot_daily", pd.DataFrame())
     inst_spot = dataset.get("inst_spot", pd.DataFrame())
@@ -697,13 +808,34 @@ def build_master_cockpit_frame(
 
     master = tx_dual.copy()
 
-    # Join MTX and TMF retail ratios
+    # Join Foreign TXO Options CALL & PUT analytics
+    opt_df = calc_foreign_options_metrics(inst_opt)
+    if not opt_df.empty:
+        master = pd.merge(master, opt_df, on="trade_date", how="left")
+
+    # Join Top-10 Large Traders (with daily change)
+    if not large_traders.empty:
+        lt = large_traders.sort_values("trade_date", ascending=True).copy()
+        lt["top10_near_chg"] = lt["top10_near_net"].diff().fillna(0).astype(int)
+        lt["spec_near_chg"] = lt["spec_near_net"].diff().fillna(0).astype(int)
+        lt["nonspec_near_chg"] = lt["nonspec_near_net"].diff().fillna(0).astype(int)
+        lt["top10_all_chg"] = lt["top10_all_net"].diff().fillna(0).astype(int)
+        lt["spec_all_chg"] = lt["spec_all_net"].diff().fillna(0).astype(int)
+        lt["nonspec_all_chg"] = lt["nonspec_all_net"].diff().fillna(0).astype(int)
+        lt["top10_far_chg"] = lt["top10_far_net"].diff().fillna(0).astype(int)
+        lt["spec_far_chg"] = lt["spec_far_net"].diff().fillna(0).astype(int)
+        lt["nonspec_far_chg"] = lt["nonspec_far_net"].diff().fillna(0).astype(int)
+        master = pd.merge(master, lt, on="trade_date", how="left")
+
+    # Join MTX and TMF retail ratios (and daily foreign MTX/TMF changes)
     mtx_df = calc_retail_long_short_ratio(inst_fut, fut_daily, "MTX")
     if not mtx_df.empty:
+        mtx_df["mtx_foreign_net_chg"] = mtx_df["mtx_foreign_net_oi"].diff().fillna(0).astype(int)
         master = pd.merge(master, mtx_df, on="trade_date", how="left")
 
     tmf_df = calc_retail_long_short_ratio(inst_fut, fut_daily, "TMF")
     if not tmf_df.empty:
+        tmf_df["tmf_foreign_net_chg"] = tmf_df["tmf_foreign_net_oi"].diff().fillna(0).astype(int)
         master = pd.merge(master, tmf_df, on="trade_date", how="left")
 
     # Join TWSE TAIEX spot + 20MA + bias
@@ -743,7 +875,6 @@ def build_master_cockpit_frame(
         for col in ("taiex_close", "taiex_ma20", "taiex_bias_20d_pct", "trade_value_billion"):
             master[col] = np.nan
 
-    # Positive/Negative Basis (期現貨正逆價差 = TX近月收盤價 - 加權指數收盤價)
     master["basis_pts"] = (master["front_close"] - master["taiex_close"]).round(2)
 
     # Join TWSE institutional spot (億元)
@@ -760,10 +891,7 @@ def build_master_cockpit_frame(
             how="left",
         )
 
-    # Join TWSE margin balance (融資餘額億元 & 近 5 日清洗幅度)
-    # Note: TWSE MI_MARGN publishes around 20:30~21:15 CST each evening.
-    # Keep raw values for exact daily charts, AND forward-fill onto pending latest day with clear as_of date
-    # so Dip Safety Score & KPIs NEVER display "N/A / 資料不足" between 15:40 and 21:15!
+    # Join TWSE margin balance (forward-filled onto pending latest day before ~21:00 CST)
     if not margin_daily.empty:
         mg = margin_daily.sort_values("trade_date", ascending=True).copy()
         mg["margin_as_of_date"] = mg["trade_date"]
@@ -819,25 +947,8 @@ def build_master_cockpit_frame(
         ):
             master[col] = np.nan
 
-    # Ensure chronological sort (foreign_oi_3d_chg already computed on full history in calc_foreign_cost_dual)
     master = master.sort_values("trade_date", ascending=True).reset_index(drop=True)
     if "foreign_oi_3d_chg" not in master.columns:
         master["foreign_oi_3d_chg"] = master["net_oi"] - master["net_oi"].shift(3)
-
-    # Compute daily Dip Safety Score (0~100)
-    scores_total: list[float] = []
-    scores_label: list[str] = []
-    for r in master.itertuples():
-        ev = evaluate_dip_safety_row(
-            bias_pct=getattr(r, "taiex_bias_20d_pct", np.nan),
-            margin_5d_pct=getattr(r, "margin_5d_chg_pct", np.nan),
-            tmf_ratio_pct=getattr(r, "tmf_retail_ratio_pct", np.nan),
-            foreign_oi_3d_chg=getattr(r, "foreign_oi_3d_chg", np.nan),
-        )
-        scores_total.append(ev["score_total"])
-        scores_label.append(ev["signal_label"])
-
-    master["dip_safety_score"] = scores_total
-    master["dip_safety_label"] = scores_label
 
     return master

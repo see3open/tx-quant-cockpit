@@ -22,6 +22,8 @@ from core.db import (
     upsert_taifex_fut_contracts,
     upsert_taifex_fut_daily,
     upsert_taifex_inst_fut,
+    upsert_taifex_inst_opt,
+    upsert_taifex_large_traders,
     upsert_twse_inst_spot,
     upsert_twse_margin_daily,
     upsert_twse_spot_daily,
@@ -30,6 +32,8 @@ from core.db import (
 logger = logging.getLogger(__name__)
 
 TAIFEX_INST_FUT_URL = "https://www.taifex.com.tw/cht/3/futContractsDateDown"
+TAIFEX_INST_OPT_URL = "https://www.taifex.com.tw/cht/3/callsAndPutsDateDown"
+TAIFEX_LARGE_TRADER_URL = "https://www.taifex.com.tw/cht/3/largeTraderFutDown"
 TAIFEX_OPENAPI_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
 TAIFEX_DAILY_FUT_URL = "https://www.taifex.com.tw/cht/3/dlFutDataDown"
 TAIFEX_MIS_QUOTE_URL = "https://mis.taifex.com.tw/futures/api/getQuoteList"
@@ -241,6 +245,164 @@ def fetch_taifex_inst_fut(
         if idx < len(chunks) - 1 and sleep_sec > 0:
             time.sleep(sleep_sec)
 
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 1B. TAIFEX 三大法人選擇權買賣權分商品日報 (TXO CALL & PUT 口數與金額)
+# ---------------------------------------------------------------------------
+
+def fetch_taifex_inst_opt(
+    start_dt: date,
+    end_dt: date,
+    session: requests.Session | None = None,
+    sleep_sec: float = 1.0,
+) -> list[dict[str, object]]:
+    """Fetch TAIFEX institutional TXO CALL/PUT daily report in <=28-day chunks."""
+    sess = session or build_session()
+    results: list[dict[str, object]] = []
+    chunks = _date_chunks(start_dt, end_dt, max_days=28)
+
+    for idx, (c_start, c_end) in enumerate(chunks):
+        payload = {
+            "queryStartDate": c_start.strftime("%Y/%m/%d"),
+            "queryEndDate": c_end.strftime("%Y/%m/%d"),
+        }
+        resp = sess.post(TAIFEX_INST_OPT_URL, data=payload, timeout=30)
+        resp.raise_for_status()
+        text = _decode_taifex_bytes(resp.content)
+        if not _is_html_or_empty(text):
+            reader = csv.DictReader(io.StringIO(text))
+            for raw_row in reader:
+                row = {
+                    (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
+                    for k, v in raw_row.items()
+                    if k is not None
+                }
+                product_name = row.get("商品名稱", "")
+                if product_name not in ("臺指選擇權", "台指選擇權"):
+                    continue
+                opt_type = row.get("買賣權別", "").upper()
+                if opt_type not in ("CALL", "PUT"):
+                    continue
+                investor_name = row.get("身份別", "")
+                investor_code = INVESTOR_NAME_MAP.get(investor_name)
+                if not investor_code:
+                    continue
+                trade_date = _norm_slash_date(row.get("日期", ""))
+                if not trade_date:
+                    continue
+
+                results.append(
+                    {
+                        "trade_date": trade_date,
+                        "option_type": opt_type,
+                        "investor_code": investor_code,
+                        "investor_name": investor_name,
+                        "buy_trade_vol": _parse_int(row.get("買方交易口數")),
+                        "buy_trade_val": _parse_int(row.get("買方交易契約金額(千元)")),
+                        "sell_trade_vol": _parse_int(row.get("賣方交易口數")),
+                        "sell_trade_val": _parse_int(row.get("賣方交易契約金額(千元)")),
+                        "net_trade_vol": _parse_int(row.get("交易口數買賣淨額")),
+                        "net_trade_val": _parse_int(row.get("交易契約金額買賣淨額(千元)")),
+                        "buy_oi": _parse_int(row.get("買方未平倉口數")),
+                        "buy_oi_val": _parse_int(row.get("買方未平倉契約金額(千元)")),
+                        "sell_oi": _parse_int(row.get("賣方未平倉口數")),
+                        "sell_oi_val": _parse_int(row.get("賣方未平倉契約金額(千元)")),
+                        "net_oi": _parse_int(row.get("未平倉口數買賣淨額")),
+                        "net_oi_val": _parse_int(row.get("未平倉契約金額買賣淨額(千元)")),
+                    }
+                )
+        if idx < len(chunks) - 1 and sleep_sec > 0:
+            time.sleep(sleep_sec)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 1C. TAIFEX 台指期十大交易人未平倉日報 (前十大 / 特定法人 / 非特法)
+# ---------------------------------------------------------------------------
+
+def fetch_taifex_large_traders(
+    start_dt: date,
+    end_dt: date,
+    session: requests.Session | None = None,
+    sleep_sec: float = 1.0,
+) -> list[dict[str, object]]:
+    """Fetch TAIFEX Top-10 large traders TX open interest (near month vs all months)."""
+    sess = session or build_session()
+    by_date: dict[str, dict[str, object]] = {}
+    chunks = _date_chunks(start_dt, end_dt, max_days=28)
+
+    for idx, (c_start, c_end) in enumerate(chunks):
+        payload = {
+            "queryStartDate": c_start.strftime("%Y/%m/%d"),
+            "queryEndDate": c_end.strftime("%Y/%m/%d"),
+        }
+        resp = sess.post(TAIFEX_LARGE_TRADER_URL, data=payload, timeout=30)
+        resp.raise_for_status()
+        text = _decode_taifex_bytes(resp.content)
+        if not _is_html_or_empty(text):
+            reader = csv.DictReader(io.StringIO(text))
+            for raw_row in reader:
+                row = {
+                    (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
+                    for k, v in raw_row.items()
+                    if k is not None
+                }
+                if row.get("商品(契約)", "") != "TX":
+                    continue
+                trade_date = _norm_slash_date(row.get("日期", ""))
+                if not trade_date:
+                    continue
+                month_code = row.get("到期月份(週別)", "")
+                trader_type = row.get("交易人類別", "")
+                if trader_type not in ("0", "1"):
+                    continue
+                net_10 = _parse_int(row.get("前十大交易人買方")) - _parse_int(row.get("前十大交易人賣方"))
+                mkt_oi = _parse_int(row.get("全市場未沖銷部位數"))
+
+                rec = by_date.setdefault(
+                    trade_date,
+                    {
+                        "trade_date": trade_date,
+                        "near_month": None,
+                        "top10_near_net": 0,
+                        "spec_near_net": 0,
+                        "nonspec_near_net": 0,
+                        "top10_all_net": 0,
+                        "spec_all_net": 0,
+                        "nonspec_all_net": 0,
+                        "top10_far_net": 0,
+                        "spec_far_net": 0,
+                        "nonspec_far_net": 0,
+                        "market_oi_all": 0,
+                    },
+                )
+                if month_code == "999999":
+                    if trader_type == "0":
+                        rec["top10_all_net"] = net_10
+                        rec["market_oi_all"] = mkt_oi
+                    else:
+                        rec["spec_all_net"] = net_10
+                elif len(month_code) == 6 and month_code.isdigit() and month_code != "666666":
+                    # Near monthly contract (YYYYMM)
+                    rec["near_month"] = month_code
+                    if trader_type == "0":
+                        rec["top10_near_net"] = net_10
+                    else:
+                        rec["spec_near_net"] = net_10
+        if idx < len(chunks) - 1 and sleep_sec > 0:
+            time.sleep(sleep_sec)
+
+    results: list[dict[str, object]] = []
+    for td, rec in sorted(by_date.items()):
+        rec["nonspec_near_net"] = int(rec["top10_near_net"]) - int(rec["spec_near_net"])
+        rec["nonspec_all_net"] = int(rec["top10_all_net"]) - int(rec["spec_all_net"])
+        rec["top10_far_net"] = int(rec["top10_all_net"]) - int(rec["top10_near_net"])
+        rec["spec_far_net"] = int(rec["spec_all_net"]) - int(rec["spec_near_net"])
+        rec["nonspec_far_net"] = int(rec["nonspec_all_net"]) - int(rec["nonspec_near_net"])
+        results.append(rec)
     return results
 
 
@@ -840,6 +1002,42 @@ def sync_market_data(
         inst_rows = fetch_taifex_inst_fut(inst_fetch_start, end_date, session=sess, sleep_sec=1.0)
         stats["inst_fut_rows"] = upsert_taifex_inst_fut(inst_rows, db_path=db_path)
         _log(f"[TAIFEX] 三大法人期貨寫入 {stats['inst_fut_rows']} 筆")
+
+    # --- Step A2: TAIFEX 三大法人選擇權買賣權日報 (TXO CALL & PUT) ---
+    existing_opt_dates = get_existing_dates("taifex_inst_opt", db_path=db_path)
+    need_full_opt = (
+        len([d for d in existing_opt_dates if start_date.isoformat() <= d <= end_date.isoformat()])
+        < target_trading_days
+    )
+    if need_full_opt or not existing_opt_dates:
+        opt_fetch_start = start_date
+    else:
+        max_opt = date.fromisoformat(max(existing_opt_dates))
+        opt_fetch_start = max(start_date, max_opt - timedelta(days=force_refresh_recent_days))
+
+    if opt_fetch_start <= end_date:
+        _log(f"[TAIFEX] 下載三大法人選擇權買賣權日報 CALL/PUT ({opt_fetch_start} ~ {end_date})...")
+        opt_rows = fetch_taifex_inst_opt(opt_fetch_start, end_date, session=sess, sleep_sec=1.0)
+        stats["inst_opt_rows"] = upsert_taifex_inst_opt(opt_rows, db_path=db_path)
+        _log(f"[TAIFEX] 三大法人選擇權寫入 {stats['inst_opt_rows']} 筆")
+
+    # --- Step A3: TAIFEX 台指期十大交易人未平倉日報 ---
+    existing_lt_dates = get_existing_dates("taifex_large_traders", db_path=db_path)
+    need_full_lt = (
+        len([d for d in existing_lt_dates if start_date.isoformat() <= d <= end_date.isoformat()])
+        < target_trading_days
+    )
+    if need_full_lt or not existing_lt_dates:
+        lt_fetch_start = start_date
+    else:
+        max_lt = date.fromisoformat(max(existing_lt_dates))
+        lt_fetch_start = max(start_date, max_lt - timedelta(days=force_refresh_recent_days))
+
+    if lt_fetch_start <= end_date:
+        _log(f"[TAIFEX] 下載台指期十大交易人未平倉日報 ({lt_fetch_start} ~ {end_date})...")
+        lt_rows = fetch_taifex_large_traders(lt_fetch_start, end_date, session=sess, sleep_sec=1.0)
+        stats["large_traders_rows"] = upsert_taifex_large_traders(lt_rows, db_path=db_path)
+        _log(f"[TAIFEX] 十大交易人寫入 {stats['large_traders_rows']} 筆")
 
     # --- Step B: TAIFEX OpenAPI latest + dlFutDataDown historical/missing ---
     try:

@@ -1,15 +1,12 @@
-"""Google Gemini AI Quantitative Strategist — Unified Gemini 4 Neon + Always-On Live Grounding.
+"""Google Gemini AI Quantitative Strategist — Unified Gemini 4 Neon + Options & Long/Short Verdict.
 
-Uses the current `google-genai` SDK (>= 3.8.0) and Interactions API (`client.interactions.create`).
-Always combines:
-  1. Official TAIFEX & TWSE verified chips data + 台指期「全」（夜盤＋日盤合併）from SQLite.
-  2. Real-time TAIFEX MIS live TX night/day quote (盤後夜盤即時走勢).
-  3. Live US equities (SOX, NASDAQ, S&P 500, TSM ADR, NVDA, VIX, 10Y Treasury, USD/TWD)
-     and Google News RSS headlines (always enabled).
-  4. User's explicit Long / Short strategy stance from Tab 3 (多單 / 空單風控連動).
-
-Primary model is unified as `gemini-4-neon` (with automatic seamless fallback to Free-Tier
-available Gemini models only when the API key has 0 Paid-Tier quota on `gemini-4-neon`).
+Synthesizes:
+  1. Official TAIFEX Futures (TX Full night+day, Foreign VWAP cost, MTX/TMF retail)
+  2. Official TAIFEX Foreign Options CALL & PUT (Contracts vs Value divergence + SP Value Flip + Put Hedge Surge)
+  3. Official TAIFEX Top-10 Large Traders (Specific vs Non-Specific Institutional)
+  4. Real-time TAIFEX MIS live night/day quote + TWSE Spot & Margin 5d flush
+  5. Always-on live US equities (SOX, NASDAQ, S&P 500, TSM ADR, NVDA, VIX, 10Y Treasury, USD/TWD) + Google News RSS
+Directly answers ONE clear question: 「現在這階段到底適合做多還是做空？」
 """
 
 from __future__ import annotations
@@ -25,27 +22,19 @@ from core.fetcher import fetch_taifex_live_tx_quote
 from core.us_market import fetch_live_macro_bundle, format_macro_bundle_text
 
 DEFAULT_GEMINI_MODEL = "gemini-4-neon"
-FALLBACK_ORDER = (
-    "gemini-4-neon",
-    "gemini-4-hydrogen",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-)
 
-SYSTEM_INSTRUCTION = """你是一位專精台灣期貨市場（臺股期貨「全」＝夜盤＋日盤、大台 TX、小台 MTX、微台 TMF）與全球總體經濟的資深量化交易策略師。
-你的任務是結合：
-1. 「期交所（TAIFEX）與證交所（TWSE）官方真實籌碼、台指期全（夜盤＋日盤合併走勢）與最新即時夜盤／日盤報價」
-2. 「即時美股行情（費半 SOX、那指 NASDAQ、S&P 500、台積電 ADR、輝達 NVDA、VIX、美債殖利率、台幣匯率）與最新財經頭條」
-3. 「使用者目前打算操作的方向（多單策略 或 空單策略）」
+SYSTEM_INSTRUCTION = """你是一位專精台灣期貨與選擇權籌碼（臺股期貨「全」＝夜盤＋日盤、外資買賣權 CALL/PUT 口數與金額背離、台指期十大交易人、微台／小台散戶反指標）與全球總體經濟的資深量化策略師。
 
-寫出**淺顯易懂、專業術語皆附白話解釋、可直接輔助風控決策**的繁體中文盤後戰情分析。
+你的核心任務只有一個：用最淺顯易懂的繁體中文白話，綜合所有官方真資料與即時美股／夜盤／新聞，直接明確回答使用者：
+**「現在這個階段，適合做多、適合做空，還是觀望等待？」**
 
-嚴格規範：
-- 所有台指期籌碼、台指全／夜盤點位與美股數字必須精確引用提供的真實數據，絕不可自行捏造數字。
-- 請用一般投資人 30 秒就能看懂的白話風格解讀（例如提到「負乖離」、「散戶多空比」、「VWAP 成本」、「逆價差」時，務必順手說清楚對多單或空單意味著什麼）。
-- 針對使用者選擇的「做多（多單）」或「做空（空單）」方向，給出具體的勝率評估、風險警示與關鍵防守點位。
-- 若發現「籌碼面看似超跌，但美股／費半／夜盤或總經新聞存在重大利空」，務必明確給出「防接刀警示」；反之若使用者選空單而夜盤／美股強噴，務必給出「防軋空警示」。
-- 最後附上一行簡短風險揭露（僅供量化研究與風控參考，非投資建議）。"""
+核心判讀邏輯（必須納入分析）：
+1. **外資選擇權「口數 vs 金額」背離邏輯**：
+   - 當外資賣權（PUT）淨口數為負（看似賣 Put 守底 / SP），但「賣權淨金額」卻由負轉正（> 0 億）或同步單日大買賣權避險時，代表外資其實是「賣價外便宜 Put 收租＋買價平貴 Put 避險」，SP 部位已開始承壓、下方支撐鬆動，不可誤判為強多！
+   - 同理，看買權（CALL）不能只看淨口數，還要看淨金額是否縮水或翻負（避免「口數正但金額負」的假多真壓天花板）。
+2. **多維度交叉驗證**：結合外資大台淨空單與 VWAP 成本緩衝、台指期十大特定法人近月動向、微台／小台散戶反指標、外資現貨買賣超、融資近 5 日清洗幅度，以及即時台指夜盤＋費半 SOX／台積電 ADR 連動。
+3. **極度白話**：絕不堆砌生硬術語，也不需要討論保證金追繳或金字塔下單口數；只要清楚講出「現在建議偏多／偏空／觀望、原因拆解、什麼價位或訊號出現才翻轉方向」。
+4. 所有數字必須嚴格引用提供的真實數據，絕不可捏造；文末附一行簡短風險揭露（僅供量化研究參考，非投資建議）。"""
 
 
 def resolve_gemini_api_key(explicit_key: str | None = None) -> str:
@@ -82,7 +71,6 @@ def _build_client(api_key: str):
 
 
 def _extract_grounding_metadata(interaction: Any) -> tuple[list[str], list[dict[str, str]]]:
-    """Extract executed Google Search queries and deduplicated URL citations from interaction.steps."""
     queries: list[str] = []
     sources: list[dict[str, str]] = []
     seen_urls: set[str] = set()
@@ -127,12 +115,7 @@ def _call_neon_with_fallback(
     prompt: str,
     previous_interaction_id: str | None = None,
 ) -> tuple[Any, str, str, str]:
-    """
-    Always try `gemini-4-neon` first (with native google_search, then with embedded live macro/news).
-    If the key is on Free Tier (429 limit:0) or experiences temporary 503, seamlessly fall back
-    so the cockpit never breaks, and return a transparent fallback note.
-    Returns: (interaction, used_model, grounding_mode, fallback_notice)
-    """
+    """Always try `gemini-4-neon` first; gracefully fall back only if key is Free Tier (limit:0) or 503."""
     attempts: list[tuple[str, bool]] = [
         ("gemini-4-neon", True),
         ("gemini-4-neon", False),
@@ -162,7 +145,7 @@ def _call_neon_with_fallback(
                 if neon_free_tier_blocked:
                     notice = (
                         f"已預設優先呼叫 `gemini-4-neon`，但偵測目前 API Key 屬免費方案（Free Tier 對 Neon 限額為 0），"
-                        f"已自動備援 `{model_name}` 完成分析；若於 Google AI Studio 開啟計費 (Paid Tier) 將自動直跑 `gemini-4-neon`。"
+                        f"已自動備援 `{model_name}` 完成分析；於 Google AI Studio 開啟計費 (Paid Tier) 即自動直跑 `gemini-4-neon`。"
                     )
                 else:
                     notice = f"`gemini-4-neon` 暫時尖峰滿載，已自動備援 `{model_name}` 完成本次分析。"
@@ -195,19 +178,17 @@ def _call_neon_with_fallback(
 
 def build_market_context_snapshot(
     master_df: pd.DataFrame,
-    safety_eval: Mapping[str, Any],
-    strategy_direction: str = "多單",
-    pyramid_risk: Mapping[str, Any] | None = None,
+    stance: Mapping[str, Any],
     live_tx_quote: Mapping[str, Any] | None = None,
 ) -> str:
-    """Serialize verified TAIFEX/TWSE chips, TX Full (night+day), live MIS quote, and Long/Short stance."""
+    """Serialize TAIFEX Futures (TX Full), Foreign Options CALL/PUT, Top-10 Traders, Retail, Margin & Live MIS."""
     if master_df.empty:
         return "目前無市場資料。"
 
     latest = master_df.iloc[-1]
     recent5 = master_df.tail(5)
 
-    def _f(v: Any, fmt: str = ",.2f", fallback: str = "待公布") -> str:
+    def _f(v: Any, fmt: str = ",.2f", fallback: str = "—") -> str:
         if v is None or pd.isna(v):
             return fallback
         return f"{float(v):{fmt}}"
@@ -218,15 +199,12 @@ def build_market_context_snapshot(
         return f"{int(round(float(v))):+,}" if signed else f"{int(round(float(v))):,}"
 
     mg_date_tag = str(latest.get("margin_as_of_date") or latest["trade_date"])
-    mg_pending_note = "（今日融資約 21:00 後公布，先沿用最新已公布日）" if latest.get("margin_is_pending") else ""
+    mg_pending_note = "（今日約 21:00 後更新，暫沿用最新已公布日）" if latest.get("margin_is_pending") else ""
 
     lines = [
         f"【最新完整交易日】：{latest['trade_date']}",
-        f"【台指期「全」（夜盤＋日盤合併完整走勢）】：",
-        f"  - 近月契約 ({latest['front_month']}) 全日：開 {_f(latest.get('all_open'), ',.0f')} / 高 {_f(latest.get('all_high'), ',.0f')} / 低 {_f(latest.get('all_low'), ',.0f')} / 收 {_f(latest.get('all_close'), ',.0f')}（全盤振幅 {_f(latest.get('all_range_pts'), ',.0f')} 點、全盤總量 {_i(latest.get('all_volume'))} 口）",
-        f"  - 當日盤後夜盤：開 {_f(latest.get('night_open'), ',.0f')} / 高 {_f(latest.get('night_high'), ',.0f')} / 低 {_f(latest.get('night_low'), ',.0f')} / 收 {_f(latest.get('night_close'), ',.0f')}（夜盤量 {_i(latest.get('night_volume'))} 口）",
-        f"  - 當日一般日盤：開 {_f(latest['front_open'], ',.0f')} / 高 {_f(latest['front_high'], ',.0f')} / 低 {_f(latest['front_low'], ',.0f')} / 收 {_f(latest['front_close'], ',.0f')}（日盤量 {_i(latest['front_volume'])} 口、OI {_i(latest['front_oi'])} 口）",
-        f"【次月轉倉】：次月 ({latest['next_month']}) 收 {_f(latest['next_close'], ',.0f')}、OI {_i(latest['next_oi'])} / 全市場總 OI {_i(latest['total_oi'])}",
+        f"【量化多空方向總評分】：{stance.get('score', 0):+.1f} / ±100（系統初步判定：{stance.get('action', '觀望')}）",
+        f"【台指期「全」（夜盤＋日盤合併）】：近月 ({latest['front_month']}) 全日 開 {_f(latest.get('all_open'), ',.0f')} / 高 {_f(latest.get('all_high'), ',.0f')} / 低 {_f(latest.get('all_low'), ',.0f')} / 收 {_f(latest.get('all_close'), ',.0f')}（全盤量 {_i(latest.get('all_volume'))}、夜盤量 {_i(latest.get('night_volume'))}）",
     ]
 
     if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
@@ -234,43 +212,31 @@ def build_market_context_snapshot(
         lines.append(
             f"【期交所即時最新盤況 ({live_tx_quote.get('active_label', '即時')})】："
             f"{act.get('name')} 最新價 {_f(act.get('last'), ',.0f')}（漲跌 {_f(act.get('diff'), '+,.0f')} 點 / {_f(act.get('diff_pct'), '+.2f')}%），"
-            f"開 {_f(act.get('open'), ',.0f')} / 高 {_f(act.get('high'), ',.0f')} / 低 {_f(act.get('low'), ',.0f')} / 量 {_i(act.get('volume'))} 口（報價時間 {act.get('time')}）"
+            f"開 {_f(act.get('open'), ',.0f')} / 高 {_f(act.get('high'), ',.0f')} / 低 {_f(act.get('low'), ',.0f')} / 量 {_i(act.get('volume'))}（時間 {act.get('time')}）"
         )
-        if live_tx_quote.get("day") and live_tx_quote.get("night"):
-            dq = live_tx_quote["day"]
-            nq = live_tx_quote["night"]
-            lines.append(
-                f"  - 即時日盤：{dq.get('last'):,.0f} ({dq.get('diff'):+,.0f}) ｜ 即時夜盤：{nq.get('last'):,.0f} ({nq.get('diff'):+,.0f}，量 {nq.get('volume'):,})"
-            )
 
     lines.extend(
         [
-            f"【現貨與價差】：加權指數收 {_f(latest['taiex_close'])}（漲跌 {_f(latest.get('taiex_change_pts'), '+,.2f')}）、成交值 {_f(latest.get('trade_value_billion'), ',.1f')} 億、20MA 乖離 {_f(latest.get('taiex_bias_20d_pct'), '+.2f')}%、期現貨正逆價差 {_f(latest.get('basis_pts'), '+.2f')} 點",
-            f"【外資大台籌碼】：未平倉淨口數 {_i(latest['net_oi'], signed=True)} 口（單日 {_i(latest['net_oi_change'], signed=True)} 口 / 近 3 日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)} 口）",
-            f"【外資持倉成本線】：",
-            f"  - 版本 A（收盤價加權）：成本 {_f(latest['avg_cost_close'])}、緩衝 {_f(latest['buffer_pts_close'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_close'], '+,.2f')} 億",
-            f"  - 版本 B（期交所真實 VWAP）：成本 {_f(latest['avg_cost_vwap'])}、緩衝 {_f(latest['buffer_pts_vwap'], '+,.1f')} 點、未實現 {_f(latest['unrealized_billion_vwap'], '+,.2f')} 億",
-            f"【散戶反指標】：微台 (TMF) 散戶多空比 {_f(latest.get('tmf_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('tmf_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('tmf_total_oi'))}）；小台 (MTX) 散戶多空比 {_f(latest.get('mtx_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('mtx_retail_net_oi'), signed=True)} / 總OI {_i(latest.get('mtx_total_oi'))}）",
-            f"【現貨法人與融資】：外資現貨 {_f(latest.get('spot_foreign_net_b'), '+.2f')} 億、三大法人合計 {_f(latest.get('spot_total_net_b'), '+.2f')} 億；融資餘額 (基準日 {mg_date_tag}{mg_pending_note}) {_f(latest.get('margin_balance_billion'))} 億（日增減 {_f(latest.get('margin_change_billion'), '+.2f')} 億 / 近5日清洗 {_f(latest.get('margin_5d_chg_pct'), '+.2f')}%）",
-            f"【左側抄底安全評分】：{safety_eval.get('score_total', 0):.1f} / 100（{safety_eval.get('signal_label', '')}）",
+            f"【外資期貨籌碼】：大台淨未平倉 {_i(latest['net_oi'], signed=True)} 口（日變動 {_i(latest['net_oi_change'], signed=True)} / 近3日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)}）；小台外資 {_i(latest.get('mtx_foreign_net_oi'), signed=True)}（日 {_i(latest.get('mtx_foreign_net_chg'), signed=True)}）；微台外資 {_i(latest.get('tmf_foreign_net_oi'), signed=True)}（日 {_i(latest.get('tmf_foreign_net_chg'), signed=True)}）",
+            f"【外資大台持倉成本線】：收盤加權 {_f(latest['avg_cost_close'])} ｜ 真實 VWAP {_f(latest['avg_cost_vwap'])}（緩衝 {_f(latest['buffer_pts_vwap'], '+,.0f')} 點、未實現 {_f(latest['unrealized_billion_vwap'], '+,.2f')} 億）",
+            "【★ 外資選擇權買賣權（CALL / PUT 口數 × 金額背離分析）】：",
+            f"  - 買權 CALL：淨未平倉 {_i(latest.get('call_net_oi'), signed=True)} 口（日增減 {_i(latest.get('call_net_oi_chg'), signed=True)}），淨金額 {_f(latest.get('call_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('call_net_val_chg_b'), '+.2f')} 億）",
+            f"  - 賣權 PUT：淨未平倉 {_i(latest.get('put_net_oi'), signed=True)} 口（日增減 {_i(latest.get('put_net_oi_chg'), signed=True)}、連賣 Put 天數 {int(latest.get('put_sp_streak') or 0)} 天），淨金額 {_f(latest.get('put_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('put_net_val_chg_b'), '+.2f')} 億）",
+            f"  - 賣權避險買盤變動：買方未平倉單日增減 {_i(latest.get('put_buy_oi_chg'), signed=True)} 口（現存買方未平倉 {_i(latest.get('put_buy_oi'))} 口 vs 賣方 {_i(latest.get('put_sell_oi'))} 口）",
+            f"  - 選擇權系統診斷：{stance.get('options_diag', {}).get('headline', '')}",
+            f"【台指期十大交易人未平倉】：前十大近月 {_i(latest.get('top10_near_net'), signed=True)}（日 {_i(latest.get('top10_near_chg'), signed=True)}）、特定法人近月 {_i(latest.get('spec_near_net'), signed=True)}（日 {_i(latest.get('spec_near_chg'), signed=True)}）、非特法近月 {_i(latest.get('nonspec_near_net'), signed=True)}（日 {_i(latest.get('nonspec_near_chg'), signed=True)}）；前十大全月 {_i(latest.get('top10_all_net'), signed=True)}",
+            f"【散戶反指標】：微台散戶多空比 {_f(latest.get('tmf_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('tmf_retail_net_oi'), signed=True)}）；小台散戶多空比 {_f(latest.get('mtx_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('mtx_retail_net_oi'), signed=True)}）",
+            f"【現貨法人、大盤與融資】：加權收 {_f(latest['taiex_close'])}（漲跌 {_f(latest.get('taiex_change_pts'), '+,.2f')}、月線乖離 {_f(latest.get('taiex_bias_20d_pct'), '+.2f')}%、價差 {_f(latest.get('basis_pts'), '+.2f')}）；外資現貨 {_f(latest.get('spot_foreign_net_b'), '+.2f')} 億、三大法人合計 {_f(latest.get('spot_total_net_b'), '+.2f')} 億；融資餘額 (基準 {mg_date_tag}{mg_pending_note}) {_f(latest.get('margin_balance_billion'))} 億（近5日清洗 {_f(latest.get('margin_5d_chg_pct'), '+.2f')}%）",
         ]
     )
-    for b in safety_eval.get("breakdown", []):
-        lines.append(f"  - {b['factor']}：{b['raw_value']} -> {b['score']}/{b['max_score']} 分（{b['note']}）")
 
-    lines.append("\n【近 5 個交易日籌碼與「台指期全」走勢】：")
+    lines.append("\n【近 5 個交易日「台指全 × 外資期權 × 十大法人」變化】：")
     for _, r in recent5.iterrows():
         lines.append(
-            f"  - {r['trade_date']} | 台指全(高{_f(r.get('all_high'), ',.0f')}/低{_f(r.get('all_low'), ',.0f')}/收{_f(r['front_close'], ',.0f')}) "
-            f"| 外資淨OI {_i(r['net_oi'], signed=True)} | 微台散戶比 {_f(r.get('tmf_retail_ratio_pct'), '+.1f')}% "
-            f"| 融資5日 {_f(r.get('margin_5d_chg_pct'), '+.2f')}% | 評分 {_f(r.get('dip_safety_score'), '.1f')}"
-        )
-
-    lines.append(f"\n【使用者目前操作意向（來自 Tab 3 金字塔風控方向）】：**{strategy_direction}**")
-    if pyramid_risk and pyramid_risk.get("valid"):
-        lines.append(
-            f"  - 試算倉位參考：{pyramid_risk['net_direction']} {pyramid_risk['total_qty']} 口、綜合均價 {pyramid_risk['avg_entry_price']:,.1f}、實際槓桿 {pyramid_risk['actual_leverage']:.2f}x、"
-            f"盤後追繳 {pyramid_risk.get('margin_call_price')}、盤中 25% 砍倉 {pyramid_risk.get('liquidation_price')}"
+            f"  - {r['trade_date']} | TX全收 {_f(r['front_close'], ',.0f')} | 大台外資 {_i(r['net_oi'], signed=True)} "
+            f"| CALL {_i(r.get('call_net_oi'), signed=True)}({_f(r.get('call_net_val_b'), '+.2f')}億) "
+            f"| PUT {_i(r.get('put_net_oi'), signed=True)}({_f(r.get('put_net_val_b'), '+.2f')}億, 買Put增{_i(r.get('put_buy_oi_chg'), signed=True)}) "
+            f"| 特法近月 {_i(r.get('spec_near_net'), signed=True)} | 微台散戶 {_f(r.get('tmf_retail_ratio_pct'), '+.1f')}%"
         )
 
     return "\n".join(lines)
@@ -278,44 +244,36 @@ def build_market_context_snapshot(
 
 def generate_daily_ai_brief(
     master_df: pd.DataFrame,
-    safety_eval: Mapping[str, Any],
+    stance: Mapping[str, Any],
     api_key: str | None = None,
-    strategy_direction: str = "多單",
-    pyramid_risk: Mapping[str, Any] | None = None,
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate a live grounded daily brief using unified Gemini 4 Neon + always-on global & TX Full grounding."""
+    """Generate a plain-language Long vs Short verdict brief using unified Gemini 4 Neon + live grounding."""
     resolved_key = resolve_gemini_api_key(api_key)
     client = _build_client(resolved_key)
 
     bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
     live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(
-        master_df,
-        safety_eval,
-        strategy_direction=strategy_direction,
-        pyramid_risk=pyramid_risk,
-        live_tx_quote=live_tx,
-    )
+    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx)
     latest_date = str(master_df["trade_date"].iloc[-1])
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     prompt = f"""目前時間：{now_tw}（台北時間）。
 
-=== 一、台指期「全」（夜盤＋日盤）即時盤況與官方籌碼（最新交易日 {latest_date}） ===
+=== 一、期交所與證交所官方真實籌碼（最新日 {latest_date}） ===
 {context_text}
 
-=== 二、即時國際美股行情與財經新聞頭條（永遠啟用聯網檢索） ===
+=== 二、即時全球美股與財經頭條（永遠聯網檢索） ===
 {macro_text}
 
-請以「白話好懂、抓重點、可直接執行」的風格，產出以下 5 個結構化段落（Markdown）：
-1. **一、30 秒白話總結與【{strategy_direction}】方向評估**（先給一句白話結論：現在適不適合做「{strategy_direction}」？有沒有黑天鵝／防接刀或防軋空警示？）
-2. **二、台指期「全」夜盤即時動態 × 美股連動**（結合即時夜盤最新價、費半 SOX、那指、台積電 ADR、VIX、美債與頭條新聞，解讀夜盤領先訊號與明日開盤跳空風險）
-3. **三、外資成本防線與籌碼白話解讀**（外資淨空單、VWAP 成本緩衝與換月轉倉，白話說明外資現在是穩賺壓盤還是有被軋空壓力）
-4. **四、散戶反指標與融資清洗進度**（微台／小台散戶多空比與融資近 5 日清洗幅度，白話判斷散戶有沒有洗乾淨）
-5. **五、針對您的【{strategy_direction}】關鍵觀察價位與風控紀律**（明確列出觀察支撐／壓力、加碼與停損觸發點，並針對目前模擬槓桿／追繳／砍倉水位給予白話提醒）
+請不要討論保證金或口數風控，直接聚焦回答「現在這階段適合做多還是做空？」，用超白話產出以下 5 段結構化戰報（Markdown）：
+1. **一、一句話直接結論：現在適合【做多 / 做空 / 觀望】？**（直接表態並給出信心強度與白話理由）
+2. **二、外資選擇權買賣權（CALL / PUT 口數 vs 金額背離）深度揭秘**（重點剖析外資賣權 PUT 口數與淨金額是否背離、有沒有單日急買 Put 避險、買權 CALL 資金是在加碼還是撤退，告訴投資人「支撐是真是假」）
+3. **三、外資期貨 × 十大特定法人 × 散戶反指標交叉判讀**（對照大台外資空單與 VWAP 成本、十大特定法人多空變化、微台散戶有沒有接刀與融資清洗進度）
+4. **四、台指期「全」夜盤即時動態 × 美股連動**（結合即時夜盤、費半 SOX、台積電 ADR、VIX 與頭條新聞，研判下一個盤面的跳空方向）
+5. **五、翻轉訊號與關鍵觀察價位**（白話指出：跌破哪裡確認轉空／站上哪裡才適合轉多，以及後續盯緊哪 2 個籌碼指標）
 """
 
     interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
@@ -329,6 +287,7 @@ def generate_daily_ai_brief(
     if not queries:
         queries = [
             "TAIFEX MIS 即時台指期夜盤／日盤報價",
+            "TAIFEX 三大法人選擇權 CALL/PUT 口數×金額 + 十大交易人",
             "Yahoo Finance (^SOX / ^IXIC / ^GSPC / TSM / NVDA / ^VIX / ^TNX / TWD=X)",
             "Google News RSS (美股/費半/台積電ADR/台指期/聯準會)",
         ]
@@ -346,7 +305,6 @@ def generate_daily_ai_brief(
         "model": model_label,
         "raw_model": used_model,
         "fallback_notice": fallback_notice,
-        "strategy_direction": strategy_direction,
         "markdown": output_text,
         "queries": queries,
         "sources": sources,
@@ -360,36 +318,28 @@ def generate_daily_ai_brief(
 def ask_ai_followup(
     question: str,
     master_df: pd.DataFrame,
-    safety_eval: Mapping[str, Any],
+    stance: Mapping[str, Any],
     api_key: str | None = None,
     previous_interaction_id: str | None = None,
-    strategy_direction: str = "多單",
-    pyramid_risk: Mapping[str, Any] | None = None,
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Answer an interactive trader question using unified Gemini 4 Neon + always-on live grounding."""
+    """Answer an interactive Long/Short trader question grounded in TAIFEX Futures+Options + Live US/News."""
     resolved_key = resolve_gemini_api_key(api_key)
     client = _build_client(resolved_key)
 
     bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
     live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(
-        master_df,
-        safety_eval,
-        strategy_direction=strategy_direction,
-        pyramid_risk=pyramid_risk,
-        live_tx_quote=live_tx,
-    )
+    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx)
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     user_input = (
-        f"[目前台北時間 {now_tw}｜使用者方向：{strategy_direction}]\n"
-        f"最新台指期「全」與籌碼數據：\n{context_text}\n\n"
+        f"[目前台北時間 {now_tw}]\n"
+        f"最新台指期「全」、外資買賣權與十大交易人籌碼：\n{context_text}\n\n"
         f"{macro_text}\n\n"
         f"使用者提問：{question}\n"
-        "請用淺顯白話搭配具體數據給出直接可執行的回覆。"
+        "請用最淺顯白話、直指「做多或做空方向」的方式回答，並引用具體數據。"
     )
 
     interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(

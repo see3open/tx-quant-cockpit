@@ -153,6 +153,44 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> Path:
                 margin_change_k REAL
             );
 
+            CREATE TABLE IF NOT EXISTS taifex_inst_opt (
+                trade_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                investor_code TEXT NOT NULL,
+                investor_name TEXT NOT NULL,
+                buy_trade_vol INTEGER NOT NULL,
+                buy_trade_val INTEGER NOT NULL,
+                sell_trade_vol INTEGER NOT NULL,
+                sell_trade_val INTEGER NOT NULL,
+                net_trade_vol INTEGER NOT NULL,
+                net_trade_val INTEGER NOT NULL,
+                buy_oi INTEGER NOT NULL,
+                buy_oi_val INTEGER NOT NULL,
+                sell_oi INTEGER NOT NULL,
+                sell_oi_val INTEGER NOT NULL,
+                net_oi INTEGER NOT NULL,
+                net_oi_val INTEGER NOT NULL,
+                PRIMARY KEY (trade_date, option_type, investor_code)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_inst_opt_type_date
+                ON taifex_inst_opt (option_type, investor_code, trade_date);
+
+            CREATE TABLE IF NOT EXISTS taifex_large_traders (
+                trade_date TEXT PRIMARY KEY,
+                near_month TEXT,
+                top10_near_net INTEGER NOT NULL DEFAULT 0,
+                spec_near_net INTEGER NOT NULL DEFAULT 0,
+                nonspec_near_net INTEGER NOT NULL DEFAULT 0,
+                top10_all_net INTEGER NOT NULL DEFAULT 0,
+                spec_all_net INTEGER NOT NULL DEFAULT 0,
+                nonspec_all_net INTEGER NOT NULL DEFAULT 0,
+                top10_far_net INTEGER NOT NULL DEFAULT 0,
+                spec_far_net INTEGER NOT NULL DEFAULT 0,
+                nonspec_far_net INTEGER NOT NULL DEFAULT 0,
+                market_oi_all INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS sync_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -229,6 +267,46 @@ def upsert_taifex_inst_fut(rows: Iterable[Mapping[str, object]], db_path: str | 
         "net_oi_val",
     ]
     return _upsert_rows(db_path, "taifex_inst_fut", cols, rows)
+
+
+def upsert_taifex_inst_opt(rows: Iterable[Mapping[str, object]], db_path: str | Path = DEFAULT_DB_PATH) -> int:
+    cols = [
+        "trade_date",
+        "option_type",
+        "investor_code",
+        "investor_name",
+        "buy_trade_vol",
+        "buy_trade_val",
+        "sell_trade_vol",
+        "sell_trade_val",
+        "net_trade_vol",
+        "net_trade_val",
+        "buy_oi",
+        "buy_oi_val",
+        "sell_oi",
+        "sell_oi_val",
+        "net_oi",
+        "net_oi_val",
+    ]
+    return _upsert_rows(db_path, "taifex_inst_opt", cols, rows)
+
+
+def upsert_taifex_large_traders(rows: Iterable[Mapping[str, object]], db_path: str | Path = DEFAULT_DB_PATH) -> int:
+    cols = [
+        "trade_date",
+        "near_month",
+        "top10_near_net",
+        "spec_near_net",
+        "nonspec_near_net",
+        "top10_all_net",
+        "spec_all_net",
+        "nonspec_all_net",
+        "top10_far_net",
+        "spec_far_net",
+        "nonspec_far_net",
+        "market_oi_all",
+    ]
+    return _upsert_rows(db_path, "taifex_large_traders", cols, rows)
 
 
 def upsert_taifex_fut_contracts(rows: Iterable[Mapping[str, object]], db_path: str | Path = DEFAULT_DB_PATH) -> int:
@@ -454,6 +532,8 @@ def get_existing_dates(table: str, where_clause: str = "", params: Sequence[obje
     """Return all trade_date strings stored in the given table."""
     allowed_tables = {
         "taifex_inst_fut",
+        "taifex_inst_opt",
+        "taifex_large_traders",
         "taifex_fut_daily",
         "taifex_fut_contracts",
         "twse_spot_daily",
@@ -480,6 +560,8 @@ def get_latest_date(table: str = "taifex_inst_fut", db_path: str | Path = DEFAUL
 def load_table_df(table: str, db_path: str | Path = DEFAULT_DB_PATH) -> pd.DataFrame:
     allowed_tables = {
         "taifex_inst_fut",
+        "taifex_inst_opt",
+        "taifex_large_traders",
         "taifex_fut_daily",
         "taifex_fut_contracts",
         "twse_spot_daily",
@@ -499,6 +581,8 @@ def load_cockpit_dataset(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, pd.
     init_db(db_path)
     return {
         "inst_fut": load_table_df("taifex_inst_fut", db_path),
+        "inst_opt": load_table_df("taifex_inst_opt", db_path),
+        "large_traders": load_table_df("taifex_large_traders", db_path),
         "fut_daily": load_table_df("taifex_fut_daily", db_path),
         "fut_contracts": load_table_df("taifex_fut_contracts", db_path),
         "spot_daily": load_table_df("twse_spot_daily", db_path),
@@ -513,6 +597,8 @@ def get_db_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, object]:
         return {"exists": False}
     tables = [
         "taifex_inst_fut",
+        "taifex_inst_opt",
+        "taifex_large_traders",
         "taifex_fut_daily",
         "twse_spot_daily",
         "twse_inst_spot",
