@@ -662,9 +662,16 @@ with tab2:
     if not opt_diag["available"]:
         st.warning("尚未同步期交所選擇權買賣權資料，請點擊左側「🔄 一鍵增量更新官方最新數據」。")
     else:
-        # Highlight Alert Panel (directly mirrors Image 1's 3-bullet analysis!)
+        # Highlight Alert Panel (directly mirrors Image 1's 3-bullet analysis, cleanly converting md bold/code to HTML!)
+        import re as _re
+
+        def _md_inline_to_html(s: str) -> str:
+            s = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+            s = _re.sub(r"`(.+?)`", r"<code style='color:#FBBF24;background:rgba(15,23,42,0.65);padding:0.05rem 0.28rem;border-radius:4px;'>\1</code>", s)
+            return s
+
         panel_cls = "alert-panel-bull" if opt_diag["severity"] == "bullish" else "alert-panel"
-        bullets_html = "".join([f"<li style='margin-bottom:0.3rem;'>{b}</li>" for b in opt_diag["bullets"]])
+        bullets_html = "".join([f"<li style='margin-bottom:0.3rem;'>{_md_inline_to_html(b)}</li>" for b in opt_diag["bullets"]])
         st.markdown(
             f'<div class="{panel_cls}">'
             f'<div style="font-size:1.05rem;font-weight:700;color:#F8FAFC;margin-bottom:0.45rem;">{opt_diag["headline"]}</div>'
