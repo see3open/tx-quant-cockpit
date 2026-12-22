@@ -22,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.ai_analyst import DEFAULT_GEMINI_MODEL, generate_daily_ai_brief, resolve_gemini_api_key
-from core.analytics import build_master_cockpit_frame, evaluate_market_stance
+from core.analytics import build_master_cockpit_frame, estimate_key_support_resistance, evaluate_market_stance
 from core.db import DEFAULT_DB_PATH, checkpoint_db, load_cockpit_dataset, save_ai_brief
 from core.fetcher import fetch_taifex_live_tx_quote, sync_market_data
 from core.us_market import fetch_live_macro_bundle
@@ -110,8 +110,21 @@ def main() -> int:
     live_tx = fetch_taifex_live_tx_quote()
     macro = fetch_live_macro_bundle()
     stance = evaluate_market_stance(master, live_tx_quote=live_tx, macro_bundle=macro)
+    sr_levels = estimate_key_support_resistance(
+        master,
+        opt_oi_walls_df=dataset.get("opt_oi_walls"),
+        live_tx_quote=live_tx,
+        macro_bundle=macro,
+    )
 
     report = format_daily_report(master, stance)
+    if sr_levels.get("available"):
+        report += (
+            f"\n• 🧱 強力壓力(難突破 R2)：{sr_levels['R2']['price']:,.0f} ({sr_levels['R2']['dist_pts']:+,.0f}點)"
+            f" | 短壓 R1：{sr_levels['R1']['price']:,.0f}"
+            f"\n• 🛡️ 短撐 S1：{sr_levels['S1']['price']:,.0f}"
+            f" | 強力支撐(地板 S2)：{sr_levels['S2']['price']:,.0f} ({sr_levels['S2']['dist_pts']:+,.0f}點)"
+        )
     print("\n" + report + "\n")
 
     if args.ai_brief and not master.empty:
@@ -120,13 +133,14 @@ def main() -> int:
             print("[AI 戰報略過] 未設定 GEMINI_API_KEY。")
         else:
             try:
-                print(f"[Gemini] 優先使用 {DEFAULT_GEMINI_MODEL} + 買賣權籌碼 + 即時美股/夜盤 產生多空戰報...")
+                print(f"[Gemini] 優先使用 {DEFAULT_GEMINI_MODEL} + 買賣權 + LIVE美股盤前 + 支撐壓力 產生多空戰報...")
                 ai_res = generate_daily_ai_brief(
                     master,
                     stance,
                     api_key=api_key,
                     macro_bundle=macro,
                     live_tx_quote=live_tx,
+                    sr_levels=sr_levels,
                 )
                 save_ai_brief(
                     trade_date=ai_res["trade_date"],

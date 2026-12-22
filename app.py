@@ -26,6 +26,7 @@ from core.ai_analyst import (
 )
 from core.analytics import (
     build_master_cockpit_frame,
+    estimate_key_support_resistance,
     evaluate_market_stance,
 )
 from core.db import (
@@ -138,6 +139,29 @@ html, body, [class*="css"] {
 .alert-panel-bull {
     background: rgba(0, 212, 170, 0.09); border: 1px solid rgba(0, 212, 170, 0.35);
     border-radius: 11px; padding: 0.85rem 1.05rem; margin: 0.65rem 0;
+}
+.premarket-strip {
+    background: linear-gradient(135deg, #10192D 0%, #0C1323 100%);
+    border: 1px solid #223252; border-radius: 12px; padding: 0.72rem 1rem; margin-bottom: 0.85rem;
+}
+.ticker-pill {
+    display: inline-flex; align-items: center; gap: 0.35rem;
+    padding: 0.22rem 0.58rem; border-radius: 8px; font-size: 0.78rem;
+    font-family: 'JetBrains Mono', monospace; font-weight: 600;
+    margin: 0.18rem 0.24rem 0.18rem 0;
+}
+.sr-card {
+    background: linear-gradient(160deg, #131B2E 0%, #0E1525 100%);
+    border: 1px solid #1F2D46; border-top-width: 3px; border-radius: 12px;
+    padding: 0.85rem 1rem; height: 100%;
+}
+.macro-strip {
+    display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.45rem 0 0.85rem 0;
+}
+.macro-chip {
+    background: #111829; border: 1px solid #1E2A42; border-radius: 9px;
+    padding: 0.42rem 0.72rem; font-size: 0.78rem; color: #CBD5E1;
+    font-variant-numeric: tabular-nums;
 }
 .stTabs [data-baseweb="tab-list"] {
     gap: 0.35rem; background-color: #101726; padding: 0.3rem;
@@ -266,16 +290,30 @@ def apply_quant_layout(fig: go.Figure, height: int = 520, title: str = "") -> go
 
 
 def _us_quote_plain_hint(sym: str, price: float, chg_pct: float) -> str:
-    if sym == "^SOX":
-        return "半導體風向球・直接牽動台積電與台指" if chg_pct < -1 else ("半導體偏強・利多台股電子" if chg_pct > 1 else "費半震盪整理")
-    if sym == "^IXIC":
-        return "美股科技主力・影響台指夜盤氣勢"
-    if sym == "^GSPC":
-        return "美股大盤基準・觀察資金避險情緒"
-    if sym == "TSM":
-        return "台積電美股溢價・明日台股開盤最準風向"
+    if sym == "SOXX":
+        return "費半 ETF 盤前最即時風向・跌幅>2% 易拖累台指跳空" if chg_pct < -1.5 else ("費半 ETF 偏強・利多台股電子" if chg_pct > 1.5 else "費半 ETF 震盪整理")
     if sym == "NVDA":
-        return "AI 權值核心・牽動台灣 AI 供應鏈"
+        return "AI 算力總龍頭・直接影響台灣 AI 伺服器與權值股"
+    if sym == "AMD":
+        return "AI GPU / CPU 二哥・觀察半導體族群是否全面轉弱或共振上攻"
+    if sym == "TSM":
+        return "台積電 ADR・最直接反映明日台積電與台指期開盤缺口"
+    if sym == "MU":
+        return "記憶體景氣指標・影響台灣半導體與記憶體族群情緒"
+    if sym == "ANT":
+        return "Anthropic AI 指標・觀察前沿 AI 模型與算力資本支出熱度"
+    if sym == "AVGO":
+        return "客製化 AI 晶片 (ASIC) 巨頭・與台積電先進製程高度連動"
+    if sym == "NQ=F":
+        return "24 小時那指 100 期貨・台指夜盤最強即時連動基準"
+    if sym == "ES=F":
+        return "24 小時標普 500 期貨・反映全球資金風險偏好"
+    if sym == "^SOX":
+        return "費半官方收盤指數・台股半導體中長期趨勢基準"
+    if sym == "^IXIC":
+        return "那斯達克綜合指數・美股科技主力基準"
+    if sym == "^GSPC":
+        return "標普 500 指數・觀察美股大盤整體風險情緒"
     if sym == "^VIX":
         return "恐慌指數偏高（波動大、防急殺）" if price >= 20 else "市場情緒平穩（低於 20）"
     if sym == "^TNX":
@@ -350,6 +388,11 @@ with st.sidebar:
         options=["雙版本對照（收盤 + 真實 VWAP）", "僅顯示版本 B（真實 VWAP）", "僅顯示版本 A（收盤加權）"],
         index=0,
     )
+    show_sr_lines = st.checkbox(
+        "K 線疊加強力支撐／壓力預估線 (R2/R1/S1/S2)",
+        value=True,
+        help="整合選擇權 CALL/PUT 最大 OI 大牆、外資 VWAP 成本、均線與波段高低點所推算的關鍵關卡。",
+    )
 
     st.divider()
     st.markdown("#### 資料庫狀態 (`data/taifex.db`)")
@@ -391,7 +434,7 @@ if master_base.empty:
     st.error("本地資料庫尚無資料，請於左側欄點擊「🔄 一鍵增量更新官方最新數據」。")
     st.stop()
 
-master_full, _, _ = load_cached_data(cost_start_date=selected_cost_start)
+master_full, dataset_full, _ = load_cached_data(cost_start_date=selected_cost_start)
 view_df = master_full.copy().reset_index(drop=True)
 live_tx = load_cached_live_tx()
 macro_bundle = load_cached_macro()
@@ -400,6 +443,12 @@ latest = master_full.iloc[-1]
 prev_row = master_full.iloc[-2] if len(master_full) >= 2 else None
 stance = evaluate_market_stance(master_full, live_tx_quote=live_tx, macro_bundle=macro_bundle)
 opt_diag = stance["options_diag"]
+sr_levels = estimate_key_support_resistance(
+    master_full,
+    opt_oi_walls_df=dataset_full.get("opt_oi_walls"),
+    live_tx_quote=live_tx,
+    macro_bundle=macro_bundle,
+)
 
 live_active = live_tx.get("active") if live_tx.get("ok") else None
 live_ref_price = float(live_active["last"]) if live_active else float(latest["front_close"])
@@ -477,6 +526,71 @@ with tab1:
         f"</div>",
         unsafe_allow_html=True,
     )
+
+    # LIVE US Pre-Market / Extended-Hours Tech Leaders Strip (SOXX, NVDA, AMD, TSM, MU, ANT, AVGO, NQ=F)
+    tech_quotes_live = macro_bundle.get("tech_quotes") or []
+    if tech_quotes_live:
+        pills_parts = []
+        for q in tech_quotes_live:
+            if not q.get("ok"):
+                continue
+            pct = float(q.get("change_pct") or 0.0)
+            p_bg = "rgba(255,83,112,0.16)" if pct > 0 else ("rgba(0,212,170,0.16)" if pct < 0 else "rgba(148,163,184,0.14)")
+            p_fg = "#FF6B86" if pct > 0 else ("#00D4AA" if pct < 0 else "#CBD5E1")
+            p_bd = "rgba(255,83,112,0.35)" if pct > 0 else ("rgba(0,212,170,0.35)" if pct < 0 else "rgba(148,163,184,0.28)")
+            pills_parts.append(
+                f'<span class="ticker-pill" style="background:{p_bg};color:{p_fg};border:1px solid {p_bd};">'
+                f'{q["symbol"]} <b>{pct:+.2f}%</b> <span style="opacity:0.78;font-weight:500;">({q["price"]:,.2f})</span></span>'
+            )
+        pills_html = "".join(pills_parts)
+        st.markdown(
+            f'<div class="premarket-strip">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.42rem;">'
+            f'<span style="font-size:0.86rem;font-weight:700;color:#F1F5F9;">🇺🇸 美股盤前／即時 LIVE 科技龍頭速覽 '
+            f'<span style="color:#38BDF8;font-weight:600;">[{macro_bundle.get("tech_session_label", "LIVE")}]</span></span>'
+            f'<span style="font-size:0.78rem;color:#FBBF24;font-weight:600;">{macro_bundle.get("tech_sentiment", "")}</span></div>'
+            f'<div>{pills_html}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    # Full-Spectrum Key Support & Hard-to-Break Resistance Estimates (R2 / R1 / S1 / S2)
+    if sr_levels.get("available"):
+        st.markdown('<div class="section-title">🧱🛡️ 全維度預估：強力壓力（難突破點位）與強力支撐點位</div>', unsafe_allow_html=True)
+        imp_note = ""
+        if sr_levels.get("premarket_implied_px") is not None and sr_levels.get("premarket_implied_pts") is not None:
+            imp_pts = float(sr_levels["premarket_implied_pts"])
+            imp_color = UP_COLOR if imp_pts > 0 else DOWN_COLOR
+            imp_note = (
+                f' ｜ 🇺🇸 <b>美股盤前隱含影響參考價：</b>'
+                f'<span style="color:{imp_color};font-weight:700;font-family:\'JetBrains Mono\',monospace;">'
+                f'{sr_levels["premarket_implied_px"]:,.0f} ({imp_pts:+,.0f} 點)</span>'
+            )
+        st.markdown(
+            f'<div class="plain-hint">💡 融合期交所選擇權 CALL/PUT 最大 OI 大牆（{sr_levels.get("wall_date") or latest["trade_date"]}）、外資 VWAP 成本、5/10/20/60MA、波段高低點與美股盤前即時情緒推算（現價基準 {sr_levels["ref_price"]:,.0f} ｜ 5MA {sr_levels["ma5"]:,.0f} / 20MA {sr_levels["ma20"]:,.0f} / 60MA {sr_levels["ma60"]:,.0f}）{imp_note}</div>',
+            unsafe_allow_html=True,
+        )
+        sr_cols = st.columns(4)
+        sr_specs = [
+            ("R2", "🧱 強力壓力・難突破天花板 (R2)", UP_COLOR, "rgba(255,83,112,0.16)", "#FF6B86"),
+            ("R1", "🧱 短線反壓關卡 (R1)", ORANGE, "rgba(251,146,60,0.16)", "#FB923C"),
+            ("S1", "🛡️ 短線防守關卡 (S1)", CYAN, "rgba(56,189,248,0.16)", "#38BDF8"),
+            ("S2", "🛡️ 強力鐵板支撐地板 (S2)", DOWN_COLOR, "rgba(0,212,170,0.16)", "#00D4AA"),
+        ]
+        for col_slot, (key, title_txt, accent, b_bg, b_fg) in zip(sr_cols, sr_specs):
+            lv = sr_levels[key]
+            with col_slot:
+                card_html = (
+                    f'<div class="sr-card" style="border-top-color:{accent};">'
+                    f'<div class="kpi-label">{title_txt}</div>'
+                    f'<div class="kpi-value" style="color:{accent};">{lv["price"]:,.0f}</div>'
+                    f'<div class="kpi-sub">距現價：<b>{lv["dist_pts"]:+,.0f} 點 ({lv["dist_pct"]:+.2f}%)</b></div>'
+                    f'<span class="badge" style="background:{b_bg};color:{b_fg};">{lv["strength"]}</span>'
+                    f'<div class="kpi-plain">💡 {lv["plain_note"]}</div>'
+                    f'</div>'
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
+        st.markdown("<div style='height:0.55rem;'></div>", unsafe_allow_html=True)
 
     # Bullish vs Bearish Evidence Split + 6-Pillar Scoreboard
     ev_l, ev_r = st.columns([1.05, 1.15])
@@ -627,6 +741,26 @@ with tab1:
         fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df["avg_cost_vwap"], mode="lines", name="外資成本 B（真實 VWAP）", line=dict(color=AMBER, width=2.6)), row=1, col=1)
     if live_active:
         fig_main.add_hline(y=live_ref_price, line_color=PURPLE, line_width=1.6, line_dash="dot", row=1, col=1, annotation_text=f"{live_tx['active_label']} {live_ref_price:,.0f}", annotation_position="top right", annotation_font_color=PURPLE)
+    if show_sr_lines and sr_levels.get("available"):
+        for sr_key, sr_lbl, sr_col, sr_dash, sr_pos in [
+            ("R2", "🧱 R2 難突破天花板", UP_COLOR, "dash", "top left"),
+            ("R1", "R1 短線反壓", ORANGE, "dot", "top left"),
+            ("S1", "S1 短線防守", CYAN, "dot", "bottom left"),
+            ("S2", "🛡️ S2 強力鐵板支撐", DOWN_COLOR, "dash", "bottom left"),
+        ]:
+            lv = sr_levels[sr_key]
+            fig_main.add_hline(
+                y=lv["price"],
+                line_color=sr_col,
+                line_width=1.7 if sr_key in ("R2", "S2") else 1.2,
+                line_dash=sr_dash,
+                row=1,
+                col=1,
+                annotation_text=f"{sr_lbl} {lv['price']:,.0f}",
+                annotation_position=sr_pos,
+                annotation_font_color=sr_col,
+                annotation_font_size=11,
+            )
 
     fig_main.add_trace(go.Bar(x=view_df["trade_date"], y=view_df["net_oi"], name="外資大台淨未平倉(口)", marker_color=[DOWN_COLOR if v < 0 else UP_COLOR for v in view_df["net_oi"]], opacity=0.65), row=2, col=1, secondary_y=False)
     unreal_col = "unrealized_billion_vwap" if use_vwap_band else "unrealized_billion_close"
@@ -793,6 +927,51 @@ with tab2:
         fig_call.update_yaxes(title_text="買權淨金額 (億元)", secondary_y=True, showgrid=False)
         st.plotly_chart(fig_call, width="stretch", theme=None)
 
+        # Chart 3: TXO Strike-by-Strike Max OI Wall Distribution (Dealer CALL Ceiling vs PUT Floor)
+        wall_df = sr_levels.get("wall_chart_df") if sr_levels.get("available") else pd.DataFrame()
+        if wall_df is not None and not wall_df.empty:
+            st.markdown(
+                f'<div class="section-title">期交所臺指選擇權 (TXO) 各履約價未平倉大牆（{sr_levels.get("wall_date", "")} 莊家天花板 vs 地板）</div>',
+                unsafe_allow_html=True,
+            )
+            c_top_str = " / ".join([f"{w['strike']:,}({w['oi']:,}口)" for w in sr_levels.get("top_call_walls", [])[:3]]) or "無"
+            p_top_str = " / ".join([f"{w['strike']:,}({w['oi']:,}口)" for w in sr_levels.get("top_put_walls", [])[:3]]) or "無"
+            st.markdown(
+                f'<div class="plain-hint">💡 莊家賣方大量堆積的履約價就是天然關卡！上檔 CALL 最大壓力牆：<b>{c_top_str}</b> ｜ 下檔 PUT 最大支撐地板：<b>{p_top_str}</b></div>',
+                unsafe_allow_html=True,
+            )
+            c_bars = wall_df[wall_df["option_type"] == "CALL"].sort_values("strike")
+            p_bars = wall_df[wall_df["option_type"] == "PUT"].sort_values("strike")
+            fig_walls = go.Figure()
+            fig_walls.add_trace(
+                go.Bar(
+                    x=c_bars["strike"], y=c_bars["oi"], name="CALL 買權未平倉（上檔壓力牆）",
+                    marker_color=UP_COLOR, opacity=0.82,
+                    hovertemplate="履約價 %{x:,.0f}｜CALL OI: %{y:,} 口<extra></extra>",
+                )
+            )
+            fig_walls.add_trace(
+                go.Bar(
+                    x=p_bars["strike"], y=p_bars["oi"], name="PUT 賣權未平倉（下檔支撐地板）",
+                    marker_color=DOWN_COLOR, opacity=0.82,
+                    hovertemplate="履約價 %{x:,.0f}｜PUT OI: %{y:,} 口<extra></extra>",
+                )
+            )
+            fig_walls.add_vline(
+                x=live_ref_price,
+                line_color=AMBER,
+                line_width=2.0,
+                line_dash="dash",
+                annotation_text=f"目前基準 {live_ref_price:,.0f}",
+                annotation_position="top right",
+                annotation_font_color=AMBER,
+            )
+            apply_quant_layout(fig_walls, height=370)
+            fig_walls.update_layout(barmode="group")
+            fig_walls.update_xaxes(type="linear", tickformat=",d", dtick=500, title_text="選擇權履約價 (Strike)")
+            fig_walls.update_yaxes(title_text="全合約未平倉量 (口)")
+            st.plotly_chart(fig_walls, width="stretch", theme=None)
+
         # Tables mirroring Image 2!
         t_left, t_right = st.columns(2)
         with t_left:
@@ -925,44 +1104,84 @@ with tab3:
 # TAB 4: AI 多空戰報 (統一 Gemini 4 Neon + 買賣權背離 + 永遠聯網美股／夜盤)
 # ===========================================================================
 with tab4:
-    st.markdown('<div class="section-title">🇺🇸 即時全球連動市場行情（美股・台積電 ADR・VIX・美債・台幣匯率）</div>', unsafe_allow_html=True)
+    th_l, th_r = st.columns([6.0, 1.4])
+    with th_l:
+        st.markdown(
+            f'<div class="section-title">🇺🇸 美股盤前／盤中 LIVE 關鍵科技股監控（SOXX・NVDA・AMD・TSM・MU・ANT・AVGO・NQ=F）</div>',
+            unsafe_allow_html=True,
+        )
+    with th_r:
+        if st.button("⚡ 刷新美股盤前 LIVE", width="stretch", help="重新向 Yahoo Finance 抓取最新盤前／盤中／盤後 5 分 K 報價"):
+            load_cached_macro.clear()
+            st.rerun()
 
-    quotes_list = macro_bundle.get("quotes", [])
-    if quotes_list:
-        q_row1 = st.columns(4)
-        q_row2 = st.columns(4)
-        for idx, q in enumerate(quotes_list[:8]):
-            col_slot = q_row1[idx] if idx < 4 else q_row2[idx - 4]
+    st.markdown(
+        f'<div class="plain-hint">💡 <b>{macro_bundle.get("tech_sentiment", "")}</b> ｜ 抓取時間：{macro_bundle.get("fetched_at", "")}（美股盤前 17:00~22:30 台北時間自動顯示 <code>🌅 盤前 LIVE</code> 漲跌幅）</div>',
+        unsafe_allow_html=True,
+    )
+
+    tech_list = macro_bundle.get("tech_quotes", [])
+    if tech_list:
+        t_row1 = st.columns(4)
+        t_row2 = st.columns(4)
+        for idx, q in enumerate(tech_list[:8]):
+            col_slot = t_row1[idx] if idx < 4 else t_row2[idx - 4]
             with col_slot:
                 if q.get("ok"):
                     chg_pct = float(q["change_pct"]) if q.get("change_pct") is not None else 0.0
-                    unit = "%" if q["kind"] == "rate" else ""
                     q_color = UP_COLOR if chg_pct > 0 else (DOWN_COLOR if chg_pct < 0 else TEXT_COLOR)
+                    reg_sub = (
+                        f"正規收盤：<b>{q['reg_price']:,.2f}</b> ｜ "
+                        if q.get("is_extended") and q.get("reg_price") is not None
+                        else ""
+                    )
+                    sess_badge = str(q.get("session_label") or "LIVE")
+                    b_bg = "rgba(56,189,248,0.18)" if q.get("is_extended") or q.get("kind") == "future" else "rgba(148,163,184,0.16)"
+                    b_fg = "#38BDF8" if q.get("is_extended") or q.get("kind") == "future" else "#CBD5E1"
                     render_kpi_card(
                         label=q["label"],
-                        value=f"{q['price']:,.2f}{unit}",
+                        value=f"{q['price']:,.2f}",
                         value_color=q_color,
-                        sub_html=f"漲跌幅：<b>{chg_pct:+.2f}%</b> ｜ 更新：{q['as_of']}",
+                        sub_html=f"即時漲跌：<b>{chg_pct:+.2f}%</b><br>{reg_sub}更新：{q['as_of']}",
                         plain_text=_us_quote_plain_hint(q["symbol"], float(q["price"]), chg_pct),
+                        badge_text=sess_badge,
+                        badge_bg=b_bg,
+                        badge_fg=b_fg,
                     )
                 else:
                     render_kpi_card(label=q["label"], value="暫無報價", value_color=MUTED_TEXT, sub_html="稍後自動重試")
 
-    st.markdown('<div class="section-title">🤖 Gemini 4 Neon 多空決策白話戰報（期貨＋外資買賣權背離＋即時美股夜盤）</div>', unsafe_allow_html=True)
+    macro_list = macro_bundle.get("macro_quotes", [])
+    if macro_list:
+        chips = []
+        for q in macro_list:
+            if not q.get("ok"):
+                continue
+            chg_pct = float(q["change_pct"]) if q.get("change_pct") is not None else 0.0
+            unit = "%" if q["kind"] == "rate" else ""
+            c_col = UP_COLOR if chg_pct > 0 else (DOWN_COLOR if chg_pct < 0 else TEXT_COLOR)
+            chips.append(
+                f'<div class="macro-chip"><span style="color:#94A3B8;">{q["label"]}</span> '
+                f'<b style="color:#F8FAFC;font-family:\'JetBrains Mono\',monospace;">{q["price"]:,.2f}{unit}</b> '
+                f'<span style="color:{c_col};font-weight:700;font-family:\'JetBrains Mono\',monospace;">({chg_pct:+.2f}%)</span></div>'
+            )
+        st.markdown(f'<div class="macro-strip">{"".join(chips)}</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="section-title">🤖 Gemini 4 Neon 多空決策白話戰報（美股盤前 LIVE＋買賣權背離＋支撐壓力預估）</div>', unsafe_allow_html=True)
 
     ai_bar1, ai_bar2 = st.columns([1.85, 1.15])
     with ai_bar1:
         st.markdown(
             f'<div style="background:#111829;border:1px solid #1E2A42;border-radius:10px;padding:0.65rem 0.9rem;font-size:0.85rem;">'
             f'🎯 <b>系統量化初步判定：</b><span style="color:{stance["verdict_color"]};font-weight:700;">{stance["action"]}（{stance["score"]:+.1f}）</span>'
-            f' &nbsp;｜&nbsp; <b>AI 引擎：</b><code>{DEFAULT_GEMINI_MODEL}</code>（永遠聯網美股＋新聞＋夜盤＋買賣權）<br>'
-            f'<span style="font-size:0.77rem;color:#94A3B8;">💡 AI 會直接整合外資 CALL/PUT 口數金額背離、十大交易人、大台成本與最新夜盤美股，白話告訴你現在適合做多還是做空。</span></div>',
+            f' &nbsp;｜&nbsp; <b>AI 引擎：</b><code>{DEFAULT_GEMINI_MODEL}</code>（永遠聯網美股盤前＋新聞＋夜盤＋支撐壓力）<br>'
+            f'<span style="font-size:0.77rem;color:#94A3B8;">💡 AI 會直接整合 SOXX/NVDA/AMD/TSM/MU/ANT 盤前 LIVE、外資買賣權背離、十大法人與選擇權大牆，給出多空策略與 R2/R1/S1/S2 攻防點位。</span></div>',
             unsafe_allow_html=True,
         )
     with ai_bar2:
         st.markdown("<div style='height:0.2rem;'></div>", unsafe_allow_html=True)
         run_brief_btn = st.button(
-            "✨ 生成最新【做多／做空】AI 戰報",
+            "✨ 生成最新【多空＋支撐壓力】AI 戰報",
             type="primary",
             width="stretch",
             disabled=not bool(active_gemini_key),
@@ -972,17 +1191,24 @@ with tab4:
         st.info("尚未偵測到 `GEMINI_API_KEY`。請於左側欄或 Streamlit Cloud Secrets 填入您的 Google AI Studio Key。")
 
     if run_brief_btn and active_gemini_key:
-        with st.spinner(f"正在抓最新台指夜盤、美股與外資買賣權籌碼，並呼叫 {DEFAULT_GEMINI_MODEL} 產出多空戰報..."):
+        with st.spinner(f"正在抓最新美股盤前 LIVE、台指夜盤、選擇權大牆，並呼叫 {DEFAULT_GEMINI_MODEL} 產出戰報..."):
             try:
                 fresh_macro = fetch_live_macro_bundle()
                 fresh_live_tx = fetch_taifex_live_tx_quote()
                 fresh_stance = evaluate_market_stance(master_full, live_tx_quote=fresh_live_tx, macro_bundle=fresh_macro)
+                fresh_sr = estimate_key_support_resistance(
+                    master_full,
+                    opt_oi_walls_df=dataset_full.get("opt_oi_walls"),
+                    live_tx_quote=fresh_live_tx,
+                    macro_bundle=fresh_macro,
+                )
                 ai_res = generate_daily_ai_brief(
                     master_full,
                     fresh_stance,
                     api_key=active_gemini_key,
                     macro_bundle=fresh_macro,
                     live_tx_quote=fresh_live_tx,
+                    sr_levels=fresh_sr,
                 )
                 save_ai_brief(
                     trade_date=ai_res["trade_date"],
@@ -1050,18 +1276,18 @@ with tab4:
         quick_question = "請用最淺顯的白話解釋今天外資選擇權 CALL 與 PUT 的口數和金額變化（特別是賣 Put 金額與買進賣權避險），告訴我這是真支撐還是假撐盤？"
     if qp2.button("🎯 一句話告訴我現在該做多、做空還是空手？", width="stretch", disabled=not bool(active_gemini_key)):
         quick_question = "綜合目前外資期貨、外資選擇權買賣權、十大特定法人、散戶多空比與即時夜盤美股，直接告訴我現在該偏多、偏空還是觀望？轉折確認點在哪？"
-    if qp3.button("🌙 今晚台指夜盤＋美股費半會怎麼帶動明天開盤？", width="stretch", disabled=not bool(active_gemini_key)):
-        quick_question = "請結合目前期交所即時夜盤、美股費半 SOX、台積電 ADR 與最新財經頭條，評估下一個交易日台指容易開高走低還是續殺？"
+    if qp3.button("🧱 檢核今日強力支撐與難突破壓力點位＋美股盤前衝擊", width="stretch", disabled=not bool(active_gemini_key)):
+        quick_question = "請結合目前美股盤前 LIVE 個股（SOXX/NVDA/AMD/TSM/MU/ANT）、台指夜盤、選擇權 CALL/PUT 大牆與外資成本，評估今天哪一個支撐最穩、哪一個壓力最難突破，明天容易怎麼走？"
 
     custom_q = st.chat_input(
-        "直接用白話提問（例如：外資大台空單十萬口又買賣權避險，明天適合做空嗎？）",
+        "直接用白話提問（例如：SOXX 與 NVDA 盤前大跌，台指會回測哪個強力支撐？哪個壓力最難過？）",
         disabled=not bool(active_gemini_key),
     )
     active_question = quick_question or custom_q
 
     if active_question and active_gemini_key:
         st.session_state["ai_chat_history"].append({"role": "user", "content": active_question, "sources": []})
-        with st.spinner("AI 幕僚正在綜合外資買賣權、期貨籌碼與即時美股夜盤..."):
+        with st.spinner("AI 幕僚正在綜合美股盤前 LIVE、選擇權大牆、外資籌碼與關鍵支撐壓力..."):
             try:
                 prev_id = st.session_state.get("ai_chat_interaction_id")
                 ans = ask_ai_followup(
@@ -1072,6 +1298,7 @@ with tab4:
                     previous_interaction_id=prev_id,
                     macro_bundle=macro_bundle,
                     live_tx_quote=live_tx,
+                    sr_levels=sr_levels,
                 )
                 st.session_state["ai_chat_interaction_id"] = ans.get("interaction_id")
                 st.session_state["ai_chat_history"].append(

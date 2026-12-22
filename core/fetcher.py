@@ -24,6 +24,7 @@ from core.db import (
     upsert_taifex_inst_fut,
     upsert_taifex_inst_opt,
     upsert_taifex_large_traders,
+    upsert_taifex_opt_oi_walls,
     upsert_twse_inst_spot,
     upsert_twse_margin_daily,
     upsert_twse_spot_daily,
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 TAIFEX_INST_FUT_URL = "https://www.taifex.com.tw/cht/3/futContractsDateDown"
 TAIFEX_INST_OPT_URL = "https://www.taifex.com.tw/cht/3/callsAndPutsDateDown"
+TAIFEX_OPT_DAILY_URL = "https://www.taifex.com.tw/cht/3/dlOptDataDown"
 TAIFEX_LARGE_TRADER_URL = "https://www.taifex.com.tw/cht/3/largeTraderFutDown"
 TAIFEX_OPENAPI_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
 TAIFEX_DAILY_FUT_URL = "https://www.taifex.com.tw/cht/3/dlFutDataDown"
@@ -403,6 +405,82 @@ def fetch_taifex_large_traders(
         rec["spec_far_net"] = int(rec["spec_all_net"]) - int(rec["spec_near_net"])
         rec["nonspec_far_net"] = int(rec["nonspec_all_net"]) - int(rec["nonspec_near_net"])
         results.append(rec)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 1D. TAIFEX 臺指選擇權 (TXO) 各履約價未平倉牆 (CALL 壓力牆 / PUT 支撐地板)
+# ---------------------------------------------------------------------------
+
+def fetch_taifex_txo_oi_walls(
+    target_date_iso: str,
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Fetch TXO strike-by-strike CALL & PUT Open Interest for a single trading date."""
+    sess = session or build_session()
+    dt_slash = target_date_iso.replace("-", "/")
+    payload = {
+        "down_type": "1",
+        "commodity_id": "TXO",
+        "queryStartDate": dt_slash,
+        "queryEndDate": dt_slash,
+    }
+    resp = sess.post(TAIFEX_OPT_DAILY_URL, data=payload, timeout=30)
+    resp.raise_for_status()
+    text = _decode_taifex_bytes(resp.content)
+    if _is_html_or_empty(text):
+        return []
+
+    reader = csv.DictReader(io.StringIO(text))
+    total_oi: dict[tuple[str, int], int] = {}
+    near_oi: dict[tuple[str, int], int] = {}
+    all_rows: list[tuple[str, str, int, int]] = []
+    months_seen: set[str] = set()
+
+    for raw_row in reader:
+        row = {
+            (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k is not None
+        }
+        if row.get("交易時段") != "一般":
+            continue
+        cm = row.get("到期月份(週別)", "")
+        cp_raw = row.get("買賣權", "")
+        opt_type = "CALL" if cp_raw == "買權" else ("PUT" if cp_raw == "賣權" else "")
+        if not opt_type or not cm:
+            continue
+        strike_f = _parse_float(row.get("履約價"))
+        oi = _parse_int(row.get("未沖銷契約數"))
+        if strike_f is None or oi <= 0:
+            continue
+        strike = int(round(strike_f))
+        months_seen.add(cm)
+        all_rows.append((cm, opt_type, strike, oi))
+
+    if not all_rows:
+        return []
+
+    # Identify nearest 2 active expiry codes (weekly + front monthly) for near_oi focus
+    near_expiries = set(sorted(months_seen)[:2])
+    for cm, opt_type, strike, oi in all_rows:
+        key = (opt_type, strike)
+        total_oi[key] = total_oi.get(key, 0) + oi
+        if cm in near_expiries:
+            near_oi[key] = near_oi.get(key, 0) + oi
+
+    results: list[dict[str, object]] = []
+    for (opt_type, strike), oi_sum in sorted(total_oi.items()):
+        if oi_sum >= 200:  # Filter negligible noise strikes to keep SQLite tiny & fast
+            results.append(
+                {
+                    "trade_date": target_date_iso,
+                    "option_type": opt_type,
+                    "strike": strike,
+                    "oi": oi_sum,
+                    "near_oi": near_oi.get((opt_type, strike), 0),
+                }
+            )
     return results
 
 
@@ -1110,6 +1188,19 @@ def sync_market_data(
         for d in get_existing_dates("taifex_inst_fut", db_path=db_path)
         if start_date.isoformat() <= d <= end_date.isoformat()
     )
+
+    # --- Step D2: TAIFEX TXO Strike OI Walls for latest trading day (Support/Resistance Walls) ---
+    if trading_days:
+        latest_td = trading_days[-1]
+        existing_wall_dates = get_existing_dates("taifex_opt_oi_walls", db_path=db_path)
+        if latest_td not in existing_wall_dates:
+            try:
+                _log(f"[TAIFEX] 下載選擇權 TXO 各履約價未平倉牆 ({latest_td})...")
+                wall_rows = fetch_taifex_txo_oi_walls(latest_td, session=sess)
+                stats["opt_oi_walls_rows"] = upsert_taifex_opt_oi_walls(wall_rows, db_path=db_path)
+                _log(f"[TAIFEX] 選擇權未平倉牆寫入 {stats['opt_oi_walls_rows']} 個關鍵履約價")
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"].append(f"TXO OI walls {latest_td}: {exc}")
 
     # --- Step E: TWSE BFI82U (institutional spot) for missing trading days only ---
     existing_bfi_dates = get_existing_dates("twse_inst_spot", db_path=db_path)

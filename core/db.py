@@ -191,6 +191,18 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> Path:
                 market_oi_all INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS taifex_opt_oi_walls (
+                trade_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                strike INTEGER NOT NULL,
+                oi INTEGER NOT NULL DEFAULT 0,
+                near_oi INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (trade_date, option_type, strike)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_opt_oi_walls_date
+                ON taifex_opt_oi_walls (trade_date, option_type);
+
             CREATE TABLE IF NOT EXISTS sync_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -289,6 +301,21 @@ def upsert_taifex_inst_opt(rows: Iterable[Mapping[str, object]], db_path: str | 
         "net_oi_val",
     ]
     return _upsert_rows(db_path, "taifex_inst_opt", cols, rows)
+
+
+def upsert_taifex_opt_oi_walls(rows: Iterable[Mapping[str, object]], db_path: str | Path = DEFAULT_DB_PATH) -> int:
+    rows_list = list(rows)
+    if not rows_list:
+        return 0
+    dates = sorted({str(r["trade_date"]) for r in rows_list})
+    with get_connection(db_path) as conn:
+        for d in dates:
+            conn.execute("DELETE FROM taifex_opt_oi_walls WHERE trade_date = ?", (d,))
+        conn.executemany(
+            "INSERT INTO taifex_opt_oi_walls (trade_date, option_type, strike, oi, near_oi) VALUES (?, ?, ?, ?, ?)",
+            [(r["trade_date"], r["option_type"], int(r["strike"]), int(r["oi"]), int(r.get("near_oi", 0))) for r in rows_list],
+        )
+    return len(rows_list)
 
 
 def upsert_taifex_large_traders(rows: Iterable[Mapping[str, object]], db_path: str | Path = DEFAULT_DB_PATH) -> int:
@@ -533,6 +560,7 @@ def get_existing_dates(table: str, where_clause: str = "", params: Sequence[obje
     allowed_tables = {
         "taifex_inst_fut",
         "taifex_inst_opt",
+        "taifex_opt_oi_walls",
         "taifex_large_traders",
         "taifex_fut_daily",
         "taifex_fut_contracts",
@@ -561,6 +589,7 @@ def load_table_df(table: str, db_path: str | Path = DEFAULT_DB_PATH) -> pd.DataF
     allowed_tables = {
         "taifex_inst_fut",
         "taifex_inst_opt",
+        "taifex_opt_oi_walls",
         "taifex_large_traders",
         "taifex_fut_daily",
         "taifex_fut_contracts",
@@ -582,6 +611,7 @@ def load_cockpit_dataset(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, pd.
     return {
         "inst_fut": load_table_df("taifex_inst_fut", db_path),
         "inst_opt": load_table_df("taifex_inst_opt", db_path),
+        "opt_oi_walls": load_table_df("taifex_opt_oi_walls", db_path),
         "large_traders": load_table_df("taifex_large_traders", db_path),
         "fut_daily": load_table_df("taifex_fut_daily", db_path),
         "fut_contracts": load_table_df("taifex_fut_contracts", db_path),

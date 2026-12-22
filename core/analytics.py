@@ -707,27 +707,39 @@ def evaluate_market_stance(
         bull_reasons.append(f"外資現貨大舉回補買超 {spot_f:+.1f} 億元，推升大盤動能")
     p5_note = f"外資現貨 {spot_f:+.1f} 億｜月線乖離 {bias_20:+.1f}%｜融資5日 {mg_5d:+.2f}%"
 
-    # --- Pillar 6: 即時台指夜盤＋美股費半／台積電 ADR (-12 ~ +12) ---
+    # --- Pillar 6: 即時台指夜盤＋美股盤前 LIVE 科技股（SOXX/NVDA/AMD/TSM/MU/ANT/NQ=F） (-12 ~ +12) ---
     p6 = 0.0
     p6_parts: list[str] = []
     if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
         act = live_tx_quote["active"]
         diff_pct = float(act.get("diff_pct") or 0.0)
-        p6 += float(np.clip(diff_pct / 1.5 * 6.0, -6.0, 6.0))
+        p6 += float(np.clip(diff_pct / 1.5 * 5.0, -5.0, 5.0))
         p6_parts.append(f"{live_tx_quote.get('active_label', '即時')} {float(act.get('diff') or 0):+.0f}點({diff_pct:+.2f}%)")
         if diff_pct >= 0.7:
             bull_reasons.append(f"期交所即時報價強漲 {float(act.get('diff') or 0):+.0f} 點（{diff_pct:+.2f}%），短線動能偏多")
         elif diff_pct <= -0.7:
             bear_reasons.append(f"期交所即時報價走弱 {float(act.get('diff') or 0):+.0f} 點（{diff_pct:+.2f}%），短線賣壓延續")
 
-    if macro_bundle and macro_bundle.get("quotes"):
-        qmap = {q["symbol"]: q for q in macro_bundle["quotes"] if q.get("ok")}
-        sox_chg = float(qmap["^SOX"]["change_pct"]) if "^SOX" in qmap and qmap["^SOX"].get("change_pct") is not None else 0.0
-        tsm_chg = float(qmap["TSM"]["change_pct"]) if "TSM" in qmap and qmap["TSM"].get("change_pct") is not None else 0.0
-        us_avg = sox_chg * 0.5 + tsm_chg * 0.5
-        p6 += float(np.clip(us_avg / 2.0 * 6.0, -6.0, 6.0))
-        if "^SOX" in qmap or "TSM" in qmap:
-            p6_parts.append(f"費半 {sox_chg:+.2f}% / TSM {tsm_chg:+.2f}%")
+    if macro_bundle:
+        tech_list = macro_bundle.get("tech_quotes") or []
+        tech_map = {q["symbol"]: q for q in tech_list if q.get("ok") and q.get("change_pct") is not None}
+        if tech_map:
+            tech_avg = float(macro_bundle.get("tech_avg_pct") or 0.0)
+            session_tag = str(macro_bundle.get("tech_session_label") or "美股")
+            p6 += float(np.clip(tech_avg / 2.2 * 7.0, -7.0, 7.0))
+            snippets = []
+            for sym in ("SOXX", "NVDA", "TSM", "AMD", "MU", "ANT"):
+                if sym in tech_map:
+                    snippets.append(f"{sym} {float(tech_map[sym]['change_pct']):+.1f}%")
+            p6_parts.append(f"{session_tag} 7股均值 {tech_avg:+.2f}%（{' / '.join(snippets[:4])}）")
+            if tech_avg <= -2.0:
+                bear_reasons.append(
+                    f"🚨 {session_tag}美股科技股重挫（均值 {tech_avg:+.2f}%：{' / '.join(snippets[:4])}），嚴防向下跳空衝擊！"
+                )
+            elif tech_avg >= 2.0:
+                bull_reasons.append(
+                    f"🚀 {session_tag}美股科技股強彈（均值 {tech_avg:+.2f}%：{' / '.join(snippets[:4])}），強力助攻台指！"
+                )
     p6 = round(float(np.clip(p6, -12.0, 12.0)), 1)
     p6_note = " ｜ ".join(p6_parts) if p6_parts else "即時美股／夜盤載入中"
 
@@ -765,7 +777,7 @@ def evaluate_market_stance(
         {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 13, "note": p3_note},
         {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 15, "note": p4_note},
         {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 13, "note": p5_note},
-        {"name": "即時台指夜盤＋美股費半／TSM ADR", "score": p6, "max_abs": 12, "note": p6_note},
+        {"name": "即時台指夜盤＋美股盤前 LIVE 科技股", "score": p6, "max_abs": 12, "note": p6_note},
     ]
 
     return {
@@ -778,6 +790,224 @@ def evaluate_market_stance(
         "bull_reasons": bull_reasons[:5],
         "bear_reasons": bear_reasons[:5],
         "options_diag": opt_diag,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4B. 全維度「強力支撐點位」與「強力壓力（難突破天花板）」預估引擎
+# ---------------------------------------------------------------------------
+
+def _cluster_price_zones(
+    candidates: list[dict[str, Any]],
+    merge_tolerance: float = 190.0,
+) -> list[dict[str, Any]]:
+    """Merge overlapping support/resistance candidates into confluence zones."""
+    if not candidates:
+        return []
+    ordered = sorted(candidates, key=lambda x: x["price"])
+    clusters: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for item in ordered[1:]:
+        cluster_center = sum(c["price"] * c["weight"] for c in clusters[-1]) / sum(c["weight"] for c in clusters[-1])
+        if abs(item["price"] - cluster_center) <= merge_tolerance:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    zones: list[dict[str, Any]] = []
+    for cl in clusters:
+        tot_w = sum(c["weight"] for c in cl)
+        w_price = sum(c["price"] * c["weight"] for c in cl) / tot_w
+        # Snap to nearest 10 pts for clean trading levels
+        snapped = round(w_price / 10.0) * 10.0
+        reasons = []
+        for c in sorted(cl, key=lambda x: -x["weight"]):
+            if c["reason"] not in reasons:
+                reasons.append(c["reason"])
+        is_opt_wall = any(c.get("is_opt_wall") for c in cl)
+        stars = "★★★ 極強鐵板" if tot_w >= 5.0 else ("★★ 強區間" if tot_w >= 2.8 else "★ 短線參考")
+        zones.append(
+            {
+                "price": snapped,
+                "weight": round(tot_w, 2),
+                "strength": stars,
+                "is_opt_wall": is_opt_wall,
+                "reasons": reasons[:3],
+                "reason_text": " ＋ ".join(reasons[:3]),
+            }
+        )
+    return zones
+
+
+def estimate_key_support_resistance(
+    master_df: pd.DataFrame,
+    opt_oi_walls_df: pd.DataFrame | None = None,
+    live_tx_quote: Mapping[str, Any] | None = None,
+    macro_bundle: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Synthesize TXO CALL/PUT Strike Max OI Walls, Foreign VWAP Cost, TX Full MAs (5/10/20/60),
+    TX Full Swing High/Low, Classic Pivot Points, and Live US Pre-Market implied gap
+    to estimate 2 Resistance levels (R1短壓 / R2強力難突破天花板) and 2 Support levels (S1短撐 / S2強力鐵板地板).
+    """
+    if master_df.empty:
+        return {"available": False}
+
+    df = master_df.sort_values("trade_date", ascending=True).reset_index(drop=True)
+    latest = df.iloc[-1]
+    live_active = live_tx_quote.get("active") if (live_tx_quote and live_tx_quote.get("ok")) else None
+    ref_px = float(live_active["last"]) if live_active else float(latest["all_close"])
+    day_close = float(latest["front_close"])
+
+    # Technical levels from TX Full (all_high / all_low / all_close)
+    closes = df["all_close"].astype(float)
+    ma5 = float(closes.tail(5).mean())
+    ma10 = float(closes.tail(10).mean())
+    ma20 = float(closes.tail(20).mean()) if len(closes) >= 10 else ma10
+    ma60 = float(closes.tail(60).mean()) if len(closes) >= 30 else ma20
+
+    high_5d = float(df["all_high"].tail(5).max())
+    low_5d = float(df["all_low"].tail(5).min())
+    high_20d = float(df["all_high"].tail(20).max())
+    low_20d = float(df["all_low"].tail(20).min())
+    low_60d = float(df["all_low"].tail(60).min())
+
+    # Classic Pivot Points from latest full session
+    h1 = float(latest["all_high"])
+    l1 = float(latest["all_low"])
+    c1 = float(latest["all_close"])
+    pivot = (h1 + l1 + c1) / 3.0
+    piv_r1 = 2.0 * pivot - l1
+    piv_s1 = 2.0 * pivot - h1
+    piv_r2 = pivot + (h1 - l1)
+    piv_s2 = pivot - (h1 - l1)
+
+    res_candidates: list[dict[str, Any]] = []
+    sup_candidates: list[dict[str, Any]] = []
+
+    def _add_candidate(px: float, weight: float, reason: str, is_opt_wall: bool = False) -> None:
+        if px is None or np.isnan(px) or px <= 0:
+            return
+        if px > ref_px + 70.0 and px <= ref_px + 6000.0:
+            res_candidates.append({"price": float(px), "weight": weight, "reason": reason, "is_opt_wall": is_opt_wall})
+        elif px < ref_px - 70.0 and px >= ref_px - 6000.0:
+            sup_candidates.append({"price": float(px), "weight": weight, "reason": reason, "is_opt_wall": is_opt_wall})
+
+    # 1. TXO Strike Max OI Walls (highest institutional authority!)
+    top_call_walls: list[dict[str, Any]] = []
+    top_put_walls: list[dict[str, Any]] = []
+    wall_chart_df = pd.DataFrame()
+    wall_date = ""
+
+    if opt_oi_walls_df is not None and not opt_oi_walls_df.empty:
+        wall_date = str(opt_oi_walls_df["trade_date"].max())
+        w_latest = opt_oi_walls_df[opt_oi_walls_df["trade_date"] == wall_date].copy()
+        wall_chart_df = w_latest[
+            (w_latest["strike"] >= ref_px - 4200) & (w_latest["strike"] <= ref_px + 4800)
+        ].copy()
+
+        # Resistance CALL walls above current price
+        calls_above = w_latest[(w_latest["option_type"] == "CALL") & (w_latest["strike"] > ref_px + 80)].sort_values("oi", ascending=False)
+        for rank, r in enumerate(calls_above.head(5).itertuples()):
+            w_val = 4.6 if rank == 0 else (3.6 if rank == 1 else 2.6)
+            _add_candidate(float(r.strike), w_val, f"選擇權 CALL 壓力牆 ({int(r.oi):,}口)", is_opt_wall=True)
+            top_call_walls.append({"strike": int(r.strike), "oi": int(r.oi), "near_oi": int(r.near_oi)})
+
+        # Support PUT walls below current price
+        puts_below = w_latest[(w_latest["option_type"] == "PUT") & (w_latest["strike"] < ref_px - 80)].sort_values("oi", ascending=False)
+        for rank, r in enumerate(puts_below.head(5).itertuples()):
+            w_val = 4.6 if rank == 0 else (3.6 if rank == 1 else 2.6)
+            _add_candidate(float(r.strike), w_val, f"選擇權 PUT 支撐地板 ({int(r.oi):,}口)", is_opt_wall=True)
+            top_put_walls.append({"strike": int(r.strike), "oi": int(r.oi), "near_oi": int(r.near_oi)})
+
+    # 2. Foreign VWAP holding cost line
+    vwap_cost = float(latest["avg_cost_vwap"])
+    if int(latest["net_oi"]) < -20000 and vwap_cost > ref_px + 100:
+        _add_candidate(vwap_cost, 3.8, f"外資大台空單 VWAP 成本線 ({vwap_cost:,.0f})")
+    elif int(latest["net_oi"]) > 10000 and vwap_cost < ref_px - 100:
+        _add_candidate(vwap_cost, 3.8, f"外資大台多單 VWAP 成本線 ({vwap_cost:,.0f})")
+
+    # 3. Moving Averages & Swing Highs/Lows & Pivots
+    _add_candidate(ma5, 1.8, f"5 日均線 ({ma5:,.0f})")
+    _add_candidate(ma10, 2.0, f"10 日均線 ({ma10:,.0f})")
+    _add_candidate(ma20, 2.7, f"20 日月線 ({ma20:,.0f})")
+    _add_candidate(ma60, 2.5, f"60 日季線 ({ma60:,.0f})")
+    _add_candidate(high_5d, 2.3, f"近 5 日全盤高點 ({high_5d:,.0f})")
+    _add_candidate(low_5d, 2.3, f"近 5 日全盤低點 ({low_5d:,.0f})")
+    _add_candidate(high_20d, 3.0, f"近 20 日波段高點 ({high_20d:,.0f})")
+    _add_candidate(low_20d, 3.0, f"近 20 日波段低點 ({low_20d:,.0f})")
+    _add_candidate(low_60d, 3.2, f"近 60 日鐵板前低 ({low_60d:,.0f})")
+    _add_candidate(piv_r1, 1.6, f"樞紐第一壓力 R1 ({piv_r1:,.0f})")
+    _add_candidate(piv_r2, 1.9, f"樞紐第二壓力 R2 ({piv_r2:,.0f})")
+    _add_candidate(piv_s1, 1.6, f"樞紐第一支撐 S1 ({piv_s1:,.0f})")
+    _add_candidate(piv_s2, 1.9, f"樞紐第二支撐 S2 ({piv_s2:,.0f})")
+
+    res_zones = _cluster_price_zones(res_candidates, merge_tolerance=190.0)
+    sup_zones = _cluster_price_zones(sup_candidates, merge_tolerance=190.0)
+
+    # Pick R1 (near resistance within +1,800) and R2 (hard ceiling above R1 + 400)
+    r1_pool = [z for z in res_zones if ref_px + 80 <= z["price"] <= ref_px + 1800]
+    r1 = max(r1_pool, key=lambda z: z["weight"] - (z["price"] - ref_px) / 2500.0) if r1_pool else (
+        res_zones[0] if res_zones else {"price": round((ref_px + 500) / 10) * 10, "weight": 1.5, "strength": "★ 參考", "reasons": ["整數關卡"], "reason_text": "整數關卡"}
+    )
+    r2_pool = [z for z in res_zones if z["price"] >= r1["price"] + 450]
+    r2 = max(r2_pool, key=lambda z: z["weight"] + (1.2 if z.get("is_opt_wall") else 0.0)) if r2_pool else (
+        {"price": round((r1["price"] + 1000) / 10) * 10, "weight": 2.0, "strength": "★★ 強區間", "reasons": ["外資成本／波段高壓區"], "reason_text": "外資成本／波段高壓區"}
+    )
+
+    # Pick S1 (near support within -1,200) and S2 (hard floor below S1 - 450)
+    s1_pool = [z for z in sup_zones if ref_px - 1200 <= z["price"] <= ref_px - 80]
+    s1 = max(s1_pool, key=lambda z: z["weight"] - (ref_px - z["price"]) / 2500.0) if s1_pool else (
+        sup_zones[-1] if sup_zones else {"price": round((ref_px - 500) / 10) * 10, "weight": 1.5, "strength": "★ 參考", "reasons": ["整數關卡"], "reason_text": "整數關卡"}
+    )
+    s2_pool = [z for z in sup_zones if z["price"] <= s1["price"] - 450]
+    s2 = max(s2_pool, key=lambda z: z["weight"] + (1.2 if z.get("is_opt_wall") else 0.0)) if s2_pool else (
+        {"price": round((s1["price"] - 1000) / 10) * 10, "weight": 2.0, "strength": "★★ 強區間", "reasons": ["波段前低防守區"], "reason_text": "波段前低防守區"}
+    )
+
+    is_sp_trap = bool(latest.get("put_sp_val_flip")) if pd.notna(latest.get("put_sp_val_flip")) else False
+
+    def _enrich(zone: dict[str, Any], role: str) -> dict[str, Any]:
+        px = float(zone["price"])
+        dist = round(px - ref_px, 0)
+        dist_pct = round((dist / ref_px) * 100.0, 2) if ref_px else 0.0
+        extra_warn = ""
+        if role == "S1" and is_sp_trap:
+            extra_warn = "（⚠️ 外資賣 Put 金額翻正，若帶量跌破恐加速下測強力地板！）"
+        elif role == "R2":
+            extra_warn = "（多指標與莊家天花板共振，沒有外資大回補極難一次站上）"
+        return {
+            **zone,
+            "dist_pts": dist,
+            "dist_pct": dist_pct,
+            "plain_note": f"{zone['reason_text']}{extra_warn}",
+        }
+
+    # Live US Pre-Market implied opening shock estimate
+    premarket_implied_px = None
+    premarket_implied_pts = None
+    if macro_bundle and macro_bundle.get("tech_avg_pct") is not None:
+        tech_avg = float(macro_bundle["tech_avg_pct"])
+        # Empirical Taiwan TX beta vs US semi/AI tech basket (~0.55 conservative)
+        implied_pts = round(day_close * (tech_avg / 100.0) * 0.55, 0)
+        premarket_implied_pts = implied_pts
+        premarket_implied_px = round((day_close + implied_pts) / 10.0) * 10.0
+
+    return {
+        "available": True,
+        "ref_price": round(ref_px, 1),
+        "wall_date": wall_date,
+        "R2": _enrich(r2, "R2"),
+        "R1": _enrich(r1, "R1"),
+        "S1": _enrich(s1, "S1"),
+        "S2": _enrich(s2, "S2"),
+        "ma5": round(ma5, 1),
+        "ma20": round(ma20, 1),
+        "ma60": round(ma60, 1),
+        "premarket_implied_px": premarket_implied_px,
+        "premarket_implied_pts": premarket_implied_pts,
+        "top_call_walls": top_call_walls[:4],
+        "top_put_walls": top_put_walls[:4],
+        "wall_chart_df": wall_chart_df,
     }
 
 

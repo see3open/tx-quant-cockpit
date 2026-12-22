@@ -180,6 +180,7 @@ def build_market_context_snapshot(
     master_df: pd.DataFrame,
     stance: Mapping[str, Any],
     live_tx_quote: Mapping[str, Any] | None = None,
+    sr_levels: Mapping[str, Any] | None = None,
 ) -> str:
     """Serialize TAIFEX Futures (TX Full), Foreign Options CALL/PUT, Top-10 Traders, Retail, Margin & Live MIS."""
     if master_df.empty:
@@ -239,6 +240,23 @@ def build_market_context_snapshot(
             f"| 特法近月 {_i(r.get('spec_near_net'), signed=True)} | 微台散戶 {_f(r.get('tmf_retail_ratio_pct'), '+.1f')}%"
         )
 
+    if sr_levels and sr_levels.get("available"):
+        r2, r1, s1, s2 = sr_levels["R2"], sr_levels["R1"], sr_levels["S1"], sr_levels["S2"]
+        lines.extend(
+            [
+                f"\n【★ 全維度量化預估：強力壓力（難突破）與強力支撐點位（基準參考價 {sr_levels['ref_price']:,.0f}）】",
+                f"  - 🧱 強力壓力・極難突破天花板 (R2)：{r2['price']:,.0f}（距現價 {r2['dist_pts']:+,.0f} 點 / {r2['strength']}）｜依據：{r2['plain_note']}",
+                f"  - 🧱 第一壓力區・短線反壓 (R1)：{r1['price']:,.0f}（距現價 {r1['dist_pts']:+,.0f} 點 / {r1['strength']}）｜依據：{r1['plain_note']}",
+                f"  - 🛡️ 第一支撐區・短線防守 (S1)：{s1['price']:,.0f}（距現價 {s1['dist_pts']:+,.0f} 點 / {s1['strength']}）｜依據：{s1['plain_note']}",
+                f"  - 🛡️ 強力支撐・關鍵鐵板地板 (S2)：{s2['price']:,.0f}（距現價 {s2['dist_pts']:+,.0f} 點 / {s2['strength']}）｜依據：{s2['plain_note']}",
+                f"  - 均線參考：5MA {sr_levels['ma5']:,.0f} ｜ 20MA月線 {sr_levels['ma20']:,.0f} ｜ 60MA季線 {sr_levels['ma60']:,.0f}",
+            ]
+        )
+        if sr_levels.get("premarket_implied_px"):
+            lines.append(
+                f"  - 美股盤前隱含跳空推估價：{sr_levels['premarket_implied_px']:,.0f}（隱含衝擊 {sr_levels['premarket_implied_pts']:+,.0f} 點）"
+            )
+
     return "\n".join(lines)
 
 
@@ -248,6 +266,7 @@ def generate_daily_ai_brief(
     api_key: str | None = None,
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
+    sr_levels: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a plain-language Long vs Short verdict brief using unified Gemini 4 Neon + live grounding."""
     resolved_key = resolve_gemini_api_key(api_key)
@@ -256,24 +275,24 @@ def generate_daily_ai_brief(
     bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
     live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx)
+    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx, sr_levels=sr_levels)
     latest_date = str(master_df["trade_date"].iloc[-1])
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     prompt = f"""目前時間：{now_tw}（台北時間）。
 
-=== 一、期交所與證交所官方真實籌碼（最新日 {latest_date}） ===
+=== 一、期交所與證交所官方真實籌碼＋支撐壓力共振推估（最新日 {latest_date}） ===
 {context_text}
 
-=== 二、即時全球美股與財經頭條（永遠聯網檢索） ===
+=== 二、LIVE 美股盤前／即時個股（SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F）與財經頭條 ===
 {macro_text}
 
-請不要討論保證金或口數風控，直接聚焦回答「現在這階段適合做多還是做空？」，用超白話產出以下 5 段結構化戰報（Markdown）：
+請不要討論保證金或口數風控，直接聚焦回答「現在這階段適合做多還是做空？」以及「關鍵支撐與難突破壓力點位」，用超白話產出以下 5 段結構化戰報（Markdown）：
 1. **一、一句話直接結論：現在適合【做多 / 做空 / 觀望】？**（直接表態並給出信心強度與白話理由）
-2. **二、外資選擇權買賣權（CALL / PUT 口數 vs 金額背離）深度揭秘**（重點剖析外資賣權 PUT 口數與淨金額是否背離、有沒有單日急買 Put 避險、買權 CALL 資金是在加碼還是撤退，告訴投資人「支撐是真是假」）
-3. **三、外資期貨 × 十大特定法人 × 散戶反指標交叉判讀**（對照大台外資空單與 VWAP 成本、十大特定法人多空變化、微台散戶有沒有接刀與融資清洗進度）
-4. **四、台指期「全」夜盤即時動態 × 美股連動**（結合即時夜盤、費半 SOX、台積電 ADR、VIX 與頭條新聞，研判下一個盤面的跳空方向）
-5. **五、翻轉訊號與關鍵觀察價位**（白話指出：跌破哪裡確認轉空／站上哪裡才適合轉多，以及後續盯緊哪 2 個籌碼指標）
+2. **二、美股盤前 LIVE 個股（SOXX／NVDA／AMD／TSM／MU／ANT）與夜盤衝擊解讀**（逐一點評費半 ETF、輝達、超微、台積電 ADR、美光、Anthropic 與那指期貨的盤前即時強弱，說明對台指下一個盤面的直接拉抬或跳空殺傷力）
+3. **三、外資選擇權買賣權（CALL / PUT 口數 vs 金額背離）× 期貨十大法人揭秘**（重點剖析外資賣權 PUT 口數與金額是否背離、單日急買 Put 避險、CALL 資金動向、大台空單與十大特定法人）
+4. **四、★ 強力支撐點位（地板）與強力壓力・難突破點位（天花板）精準預估**（整合選擇權最大未平倉牆、外資 VWAP 成本、均線波段與美股盤前跳空，明確列出：**強力難突破壓力 R2、短線反壓 R1、短線防守 S1、強力鐵板支撐 S2**，並白話講清楚「為什麼這裡難突破／為什麼這裡有撐或容易跌破」）
+5. **五、操作節奏與多空翻轉觀察條件**（白話指出：站穩哪個壓力才算轉多、跌破哪個支撐會加速下殺）
 """
 
     interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
@@ -323,15 +342,16 @@ def ask_ai_followup(
     previous_interaction_id: str | None = None,
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
+    sr_levels: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Answer an interactive Long/Short trader question grounded in TAIFEX Futures+Options + Live US/News."""
+    """Answer an interactive Long/Short trader question grounded in TAIFEX Futures+Options + Live US Pre-Market."""
     resolved_key = resolve_gemini_api_key(api_key)
     client = _build_client(resolved_key)
 
     bundle = macro_bundle if macro_bundle is not None else fetch_live_macro_bundle()
     live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
-    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx)
+    context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx, sr_levels=sr_levels)
     now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     user_input = (
