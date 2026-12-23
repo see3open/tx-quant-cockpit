@@ -44,9 +44,11 @@ def _fix_cjk_markdown_bold(md: str) -> str:
     """Fix CommonMark emphasis edge-case where `**「...」**` renders literal asterisks next to CJK chars."""
     if not md:
         return md
+    # Move outer CJK brackets outside bold markers: **「foo」** -> 「**foo**」
     md = re.sub(r"\*\*([「『（【《])([^*\n]+?)([」』）】》])\*\*", r"\1**\2**\3", md)
-    md = re.sub(r"([^\s*])\*\*([「『（【《])", r"\1 **\2", md)
-    md = re.sub(r"([」』）】》])\*\*([^\s*])", r"\1** \2", md)
+    # Trim any accidental inner whitespace inside bold spans: **-1.26% ** -> **-1.26%**
+    md = re.sub(r"\*\*[ \t]+([^*\n]+?)\*\*", r"**\1**", md)
+    md = re.sub(r"\*\*([^*\n]+?)[ \t]+\*\*", r"**\1**", md)
     return md
 
 
