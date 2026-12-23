@@ -564,7 +564,7 @@ def evaluate_market_stance(
     bull_reasons: list[str] = []
     bear_reasons: list[str] = []
 
-    # --- Pillar 1: 外資大台期貨趨勢與成本 (-22 ~ +22) ---
+    # --- Pillar 1: 外資大台期貨趨勢與成本 (-21 ~ +21) ---
     net_oi = int(row["net_oi"])
     oi_3d = float(row.get("foreign_oi_3d_chg")) if pd.notna(row.get("foreign_oi_3d_chg")) else 0.0
     buf_vwap = float(row.get("buffer_pts_vwap")) if pd.notna(row.get("buffer_pts_vwap")) else 0.0
@@ -572,9 +572,9 @@ def evaluate_market_stance(
     p1 = 0.0
     # Level of net OI (-14 ~ +14)
     p1 += float(np.clip(net_oi / 60000.0 * 14.0, -14.0, 14.0))
-    # 3-day momentum (-8 ~ +8)
-    p1 += float(np.clip(oi_3d / 12000.0 * 8.0, -8.0, 8.0))
-    p1 = round(float(np.clip(p1, -22.0, 22.0)), 1)
+    # 3-day momentum (-7 ~ +7)
+    p1 += float(np.clip(oi_3d / 12000.0 * 7.0, -7.0, 7.0))
+    p1 = round(float(np.clip(p1, -21.0, 21.0)), 1)
 
     if net_oi <= -60000:
         bear_reasons.append(f"外資大台淨空單高達 {net_oi:,} 口（距離 VWAP 成本仍有 {buf_vwap:+,.0f} 點獲利緩衝），空方架構穩固")
@@ -640,21 +640,21 @@ def evaluate_market_stance(
             p2 += 4.0
             bull_reasons.append(f"外資單日大減賣權避險 {put_buy_chg:,} 口，恐慌情緒降溫")
 
-        p2 = round(float(np.clip(p2, -25.0, 25.0)), 1)
+        p2 = round(float(np.clip(p2, -24.0, 24.0)), 1)
         p2_note = opt_diag["headline"]
     else:
         p2_note = "選擇權資料尚未載入"
 
-    # --- Pillar 3: 台指期十大交易人（特定法人近月） (-13 ~ +13) ---
+    # --- Pillar 3: 台指期十大交易人（特定法人近月） (-12 ~ +12) ---
     spec_near = row.get("spec_near_net")
     spec_near_chg = row.get("spec_near_chg")
     p3 = 0.0
     if pd.notna(spec_near):
         sn = int(spec_near)
         snc = int(spec_near_chg or 0)
-        p3 += float(np.clip(sn / 15000.0 * 9.0, -9.0, 9.0))
+        p3 += float(np.clip(sn / 15000.0 * 8.0, -8.0, 8.0))
         p3 += float(np.clip(snc / 3000.0 * 4.0, -4.0, 4.0))
-        p3 = round(float(np.clip(p3, -13.0, 13.0)), 1)
+        p3 = round(float(np.clip(p3, -12.0, 12.0)), 1)
         if sn >= 5000 and snc >= 0:
             bull_reasons.append(f"十大特定法人近月維持淨多單 {sn:+,} 口（日增 {snc:+,}），內外資大戶仍有撐盤部位")
         elif sn >= 3000 and snc < -1000:
@@ -665,12 +665,11 @@ def evaluate_market_stance(
     else:
         p3_note = "十大交易人資料尚未載入"
 
-    # --- Pillar 4: 散戶反指標（微台 TMF + 小台 MTX 多空比） (-15 ~ +15) ---
+    # --- Pillar 4: 散戶反指標（微台 TMF + 小台 MTX 多空比） (-14 ~ +14) ---
     tmf_r = float(row["tmf_retail_ratio_pct"]) if pd.notna(row.get("tmf_retail_ratio_pct")) else 0.0
     mtx_r = float(row["mtx_retail_ratio_pct"]) if pd.notna(row.get("mtx_retail_ratio_pct")) else 0.0
-    # Retail is counter-indicator: positive retail ratio -> bearish (-), negative retail ratio -> bullish (+)
     combo_retail = tmf_r * 0.65 + mtx_r * 0.35
-    p4 = round(float(np.clip(-combo_retail / 35.0 * 15.0, -15.0, 15.0)), 1)
+    p4 = round(float(np.clip(-combo_retail / 35.0 * 14.0, -14.0, 14.0)), 1)
     if tmf_r > 35:
         bear_reasons.append(f"微台散戶多空比達 {tmf_r:+.1f}%（過熱接刀），反指標不利做多")
     elif tmf_r < -5:
@@ -679,27 +678,24 @@ def evaluate_market_stance(
         "散戶偏多接刀・不利多方" if combo_retail > 15 else ("散戶翻空・有利反彈" if combo_retail < -5 else "散戶籌碼中性")
     ) + "）"
 
-    # --- Pillar 5: 現貨法人、月線位階與融資清洗 (-13 ~ +13) ---
+    # --- Pillar 5: 現貨法人、月線位階與融資清洗 (-12 ~ +12) ---
     spot_f = float(row["spot_foreign_net_b"]) if pd.notna(row.get("spot_foreign_net_b")) else 0.0
     bias_20 = float(row["taiex_bias_20d_pct"]) if pd.notna(row.get("taiex_bias_20d_pct")) else 0.0
     mg_5d = float(row["margin_5d_chg_pct"]) if pd.notna(row.get("margin_5d_chg_pct")) else 0.0
 
     p5 = 0.0
-    # Foreign spot flow (-7 ~ +7)
-    p5 += float(np.clip(spot_f / 200.0 * 7.0, -7.0, 7.0))
-    # Trend vs 20MA (-3 ~ +3): above 20MA trend bullish; deep oversold <-7% gets mild bounce credit
+    p5 += float(np.clip(spot_f / 200.0 * 6.0, -6.0, 6.0))
     if bias_20 >= 0:
         p5 += min(3.0, bias_20 * 0.6)
     elif bias_20 <= -7.0:
-        p5 += 2.0  # Extreme oversold bounce buffer
+        p5 += 2.0
     else:
         p5 += max(-3.0, bias_20 * 0.5)
-    # Margin 5d flush (-3 ~ +3): heavy flush helps bottoming; rising margin in downtrend hurts
     if mg_5d <= -3.0:
         p5 += min(3.0, abs(mg_5d) * 0.5)
     elif mg_5d > 1.5:
         p5 -= min(3.0, mg_5d * 0.6)
-    p5 = round(float(np.clip(p5, -13.0, 13.0)), 1)
+    p5 = round(float(np.clip(p5, -12.0, 12.0)), 1)
 
     if spot_f <= -100:
         bear_reasons.append(f"外資現貨大幅提款賣超 {spot_f:+.1f} 億元，權值股承壓")
@@ -707,7 +703,7 @@ def evaluate_market_stance(
         bull_reasons.append(f"外資現貨大舉回補買超 {spot_f:+.1f} 億元，推升大盤動能")
     p5_note = f"外資現貨 {spot_f:+.1f} 億｜月線乖離 {bias_20:+.1f}%｜融資5日 {mg_5d:+.2f}%"
 
-    # --- Pillar 6: 即時台指夜盤＋美股盤前 LIVE 科技股（SOXX/NVDA/AMD/TSM/MU/ANT/NQ=F） (-12 ~ +12) ---
+    # --- Pillar 6: 即時台指夜盤＋美股盤前 LIVE＋全球重磅總經數據（PCE/CPI/非農/FOMC） (-17 ~ +17) ---
     p6 = 0.0
     p6_parts: list[str] = []
     if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
@@ -720,18 +716,19 @@ def evaluate_market_stance(
         elif diff_pct <= -0.7:
             bear_reasons.append(f"期交所即時報價走弱 {float(act.get('diff') or 0):+.0f} 點（{diff_pct:+.2f}%），短線賣壓延續")
 
+    macro_cal = None
     if macro_bundle:
         tech_list = macro_bundle.get("tech_quotes") or []
         tech_map = {q["symbol"]: q for q in tech_list if q.get("ok") and q.get("change_pct") is not None}
         if tech_map:
             tech_avg = float(macro_bundle.get("tech_avg_pct") or 0.0)
             session_tag = str(macro_bundle.get("tech_session_label") or "美股")
-            p6 += float(np.clip(tech_avg / 2.2 * 7.0, -7.0, 7.0))
+            p6 += float(np.clip(tech_avg / 2.2 * 6.0, -6.0, 6.0))
             snippets = []
             for sym in ("SOXX", "NVDA", "TSM", "AMD", "MU", "ANT"):
                 if sym in tech_map:
                     snippets.append(f"{sym} {float(tech_map[sym]['change_pct']):+.1f}%")
-            p6_parts.append(f"{session_tag} 7股均值 {tech_avg:+.2f}%（{' / '.join(snippets[:4])}）")
+            p6_parts.append(f"{session_tag} 7股均值 {tech_avg:+.2f}%（{' / '.join(snippets[:3])}）")
             if tech_avg <= -2.0:
                 bear_reasons.append(
                     f"🚨 {session_tag}美股科技股重挫（均值 {tech_avg:+.2f}%：{' / '.join(snippets[:4])}），嚴防向下跳空衝擊！"
@@ -740,8 +737,37 @@ def evaluate_market_stance(
                 bull_reasons.append(
                     f"🚀 {session_tag}美股科技股強彈（均值 {tech_avg:+.2f}%：{' / '.join(snippets[:4])}），強力助攻台指！"
                 )
-    p6 = round(float(np.clip(p6, -12.0, 12.0)), 1)
-    p6_note = " ｜ ".join(p6_parts) if p6_parts else "即時美股／夜盤載入中"
+
+        # Global Economic Calendar Surprise & Imminent Event Impact (-6 ~ +6)
+        macro_cal = macro_bundle.get("calendar") or {}
+        if macro_cal.get("ok"):
+            cal_score = float(macro_cal.get("impact_score") or 0.0)
+            p6 += float(np.clip(cal_score, -6.0, 6.0))
+            recent_ev = macro_cal.get("recent_released") or []
+            imminent_ev = macro_cal.get("imminent_24h") or []
+            if recent_ev:
+                ev_tags = [f"{e['zh_name'].replace('美國', '')} {e['actual_str']}(預{e['forecast_str']})" for e in recent_ev[:3]]
+                p6_parts.append(f"重磅數據 {cal_score:+.1f}（{' / '.join(ev_tags)}）")
+                if cal_score <= -1.5:
+                    bear_reasons.insert(
+                        0,
+                        f"🔥 剛公布重磅總經偏空／偏鷹（{'、'.join(ev_tags)}），壓抑降息預期並施壓美股與台指！",
+                    )
+                elif cal_score >= 1.5:
+                    bull_reasons.insert(
+                        0,
+                        f"🌟 剛公布重磅總經偏多／偏鴿（{'、'.join(ev_tags)}），有助緩和利率壓力、提振多方！",
+                    )
+            if imminent_ev:
+                imm_top = imminent_ev[0]
+                p6_parts.append(f"⏰ {imm_top['dt_tw_short']} {imm_top['zh_name']}")
+                if imm_top.get("tier") == "S":
+                    bear_reasons.append(
+                        f"⏰ 重大事件警戒：{imm_top['dt_tw_short']} 將公布【{imm_top['zh_name']}】，數據前後慎防雙巴劇烈洗盤！"
+                    )
+
+    p6 = round(float(np.clip(p6, -17.0, 17.0)), 1)
+    p6_note = " ｜ ".join(p6_parts) if p6_parts else "即時美股／夜盤／總經日曆載入中"
 
     total_score = round(float(np.clip(p1 + p2 + p3 + p4 + p5 + p6, -100.0, 100.0)), 1)
 
@@ -772,12 +798,12 @@ def evaluate_market_stance(
         summary_plain = "期貨、選擇權買賣權與現貨資金全面偏空，外資空單架構完整且避險升溫，順勢以逢反彈做空為主，嚴禁逆勢抄底。"
 
     pillars = [
-        {"name": "外資大台期貨趨勢與成本", "score": p1, "max_abs": 22, "note": p1_note},
-        {"name": "外資選擇權買賣權（CALL/PUT 口數×金額）", "score": p2, "max_abs": 25, "note": p2_note},
-        {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 13, "note": p3_note},
-        {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 15, "note": p4_note},
-        {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 13, "note": p5_note},
-        {"name": "即時台指夜盤＋美股盤前 LIVE 科技股", "score": p6, "max_abs": 12, "note": p6_note},
+        {"name": "外資大台期貨趨勢與成本", "score": p1, "max_abs": 21, "note": p1_note},
+        {"name": "外資選擇權買賣權（CALL/PUT 口數×金額）", "score": p2, "max_abs": 24, "note": p2_note},
+        {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 12, "note": p3_note},
+        {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 14, "note": p4_note},
+        {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 12, "note": p5_note},
+        {"name": "即時台指夜盤＋美股盤前 LIVE＋重磅總經數據", "score": p6, "max_abs": 17, "note": p6_note},
     ]
 
     return {
@@ -787,9 +813,10 @@ def evaluate_market_stance(
         "verdict_color": verdict_color,
         "summary_plain": summary_plain,
         "pillars": pillars,
-        "bull_reasons": bull_reasons[:5],
-        "bear_reasons": bear_reasons[:5],
+        "bull_reasons": bull_reasons[:6],
+        "bear_reasons": bear_reasons[:6],
         "options_diag": opt_diag,
+        "macro_calendar": macro_cal,
     }
 
 

@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime
 from typing import Any, Mapping
 
 import pandas as pd
 
 from core.fetcher import fetch_taifex_live_tx_quote
-from core.us_market import fetch_live_macro_bundle, format_macro_bundle_text
+from core.us_market import TZ_TAIPEI, fetch_live_macro_bundle, format_macro_bundle_text
 
 DEFAULT_GEMINI_MODEL = "gemini-4-neon"
 
@@ -32,9 +33,21 @@ SYSTEM_INSTRUCTION = """你是一位專精台灣期貨與選擇權籌碼（臺�
 1. **外資選擇權「口數 vs 金額」背離邏輯**：
    - 當外資賣權（PUT）淨口數為負（看似賣 Put 守底 / SP），但「賣權淨金額」卻由負轉正（> 0 億）或同步單日大買賣權避險時，代表外資其實是「賣價外便宜 Put 收租＋買價平貴 Put 避險」，SP 部位已開始承壓、下方支撐鬆動，不可誤判為強多！
    - 同理，看買權（CALL）不能只看淨口數，還要看淨金額是否縮水或翻負（避免「口數正但金額負」的假多真壓天花板）。
-2. **多維度交叉驗證**：結合外資大台淨空單與 VWAP 成本緩衝、台指期十大特定法人近月動向、微台／小台散戶反指標、外資現貨買賣超、融資近 5 日清洗幅度，以及即時台指夜盤＋費半 SOX／台積電 ADR 連動。
-3. **極度白話**：絕不堆砌生硬術語，也不需要討論保證金追繳或金字塔下單口數；只要清楚講出「現在建議偏多／偏空／觀望、原因拆解、什麼價位或訊號出現才翻轉方向」。
-4. 所有數字必須嚴格引用提供的真實數據，絕不可捏造；文末附一行簡短風險揭露（僅供量化研究參考，非投資建議）。"""
+2. **全球重磅總經數據驅動邏輯（絕不可遺漏）**：
+   - 凡是過去 24 小時剛公布或未來 24 小時內將公布的 S/A 級總經事件（如 **美國核心/整體 PCE、CPI、非農就業 NFP、聯準會 FOMC 利率決議與談話、GDP、ISM PMI、PPI、初領失業金、零售銷售、耐久財訂單、日本央行 BOJ、台灣外銷訂單**），都必須逐項比對「實際值 vs 預期值 vs 前值」，並用白話說明它對聯準會升息／降息預期、美債殖利率（10Y）、美元指數（DXY）、美股科技股與台指期的直接衝擊！
+3. **多維度交叉驗證**：結合外資大台淨空單與 VWAP 成本緩衝、台指期十大特定法人近月動向、微台／小台散戶反指標、外資現貨買賣超、融資近 5 日清洗幅度，以及即時台指夜盤＋美股盤前 LIVE 科技龍頭（SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F）。
+4. **極度白話與乾淨排版**：絕不堆砌生硬術語，也不需要討論保證金追繳或金字塔下單口數；粗體標記 `**文字**` 不要緊貼中文引號 `「` 或 `（` 內側（應寫成「**文字**」而非 **「文字」**），以免 Markdown 解析異常。
+5. 所有數字必須嚴格引用提供的真實數據，絕不可捏造；文末附一行簡短風險揭露（僅供量化研究參考，非投資建議）。"""
+
+
+def _fix_cjk_markdown_bold(md: str) -> str:
+    """Fix CommonMark emphasis edge-case where `**「...」**` renders literal asterisks next to CJK chars."""
+    if not md:
+        return md
+    md = re.sub(r"\*\*([「『（【《])([^*\n]+?)([」』）】》])\*\*", r"\1**\2**\3", md)
+    md = re.sub(r"([^\s*])\*\*([「『（【《])", r"\1 **\2", md)
+    md = re.sub(r"([」』）】》])\*\*([^\s*])", r"\1** \2", md)
+    return md
 
 
 def resolve_gemini_api_key(explicit_key: str | None = None) -> str:
@@ -277,38 +290,40 @@ def generate_daily_ai_brief(
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
     context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx, sr_levels=sr_levels)
     latest_date = str(master_df["trade_date"].iloc[-1])
-    now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now_tw = datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M")
 
     prompt = f"""目前時間：{now_tw}（台北時間）。
 
 === 一、期交所與證交所官方真實籌碼＋支撐壓力共振推估（最新日 {latest_date}） ===
 {context_text}
 
-=== 二、LIVE 美股盤前／即時個股（SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F）與財經頭條 ===
+=== 二、★ 全球重磅總經數據日曆（剛公布實際值 vs 預期值＋未來重磅預告）＋LIVE 美股個股與即時快訊 ===
 {macro_text}
 
-請不要討論保證金或口數風控，直接聚焦回答「現在這階段適合做多還是做空？」以及「關鍵支撐與難突破壓力點位」，用超白話產出以下 5 段結構化戰報（Markdown）：
+請不要討論保證金或口數風控，直接聚焦回答「現在這階段適合做多還是做空？」、「重磅總經數據衝擊」以及「關鍵支撐與難突破壓力點位」，用超白話產出以下 6 段結構化戰報（Markdown）：
 1. **一、一句話直接結論：現在適合【做多 / 做空 / 觀望】？**（直接表態並給出信心強度與白話理由）
-2. **二、美股盤前 LIVE 個股（SOXX／NVDA／AMD／TSM／MU／ANT）與夜盤衝擊解讀**（逐一點評費半 ETF、輝達、超微、台積電 ADR、美光、Anthropic 與那指期貨的盤前即時強弱，說明對台指下一個盤面的直接拉抬或跳空殺傷力）
-3. **三、外資選擇權買賣權（CALL / PUT 口數 vs 金額背離）× 期貨十大法人揭秘**（重點剖析外資賣權 PUT 口數與金額是否背離、單日急買 Put 避險、CALL 資金動向、大台空單與十大特定法人）
-4. **四、★ 強力支撐點位（地板）與強力壓力・難突破點位（天花板）精準預估**（整合選擇權最大未平倉牆、外資 VWAP 成本、均線波段與美股盤前跳空，明確列出：**強力難突破壓力 R2、短線反壓 R1、短線防守 S1、強力鐵板支撐 S2**，並白話講清楚「為什麼這裡難突破／為什麼這裡有撐或容易跌破」）
-5. **五、操作節奏與多空翻轉觀察條件**（白話指出：站穩哪個壓力才算轉多、跌破哪個支撐會加速下殺）
+2. **二、★ 全球重磅總經數據衝擊解讀與未來事件預警（PCE／CPI／非農／FOMC／GDP／央行）**（必須先完整拆解「過去 24 小時剛公布的實際值 vs 市場預期 vs 前值」，白話說明對聯準會升息／降息、10 年期美債、美元指數 DXY 與台指的直接衝擊；再點出「未來 24 小時～3 週」要避開雙巴震盪的重磅事件排程）
+3. **三、美股盤前／盤中 LIVE 個股（SOXX／NVDA／AMD／TSM／MU／ANT／AVGO／NQ=F）與夜盤連動**（逐一點評在重磅數據與新聞衝擊下，美股半導體與 AI 領頭羊的即時強弱，說明對台指下一個盤面的直接拉抬或跳空殺傷力）
+4. **四、外資選擇權買賣權（CALL / PUT 口數 vs 金額背離）× 期貨十大法人揭秘**（重點剖析外資賣權 PUT 口數與金額是否背離、單日急買 Put 避險、CALL 資金動向、大台空單與十大特定法人）
+5. **五、★ 強力支撐點位（地板）與強力壓力・難突破點位（天花板）精準預估**（整合選擇權最大未平倉牆、外資 VWAP 成本、均線波段與美股盤前跳空，明確列出：**強力難突破壓力 R2、短線反壓 R1、短線防守 S1、強力鐵板支撐 S2**，並白話講清楚「為什麼這裡難突破／為什麼這裡有撐或容易跌破」）
+6. **六、操作節奏與多空翻轉觀察條件**（白話指出：站穩哪個壓力才算轉多、跌破哪個支撐會加速下殺，以及重大數據公布前後的避險節奏）
 """
 
     interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
         client=client,
         prompt=prompt,
     )
-    output_text = (getattr(interaction, "output_text", None) or "").strip()
+    output_text = _fix_cjk_markdown_bold((getattr(interaction, "output_text", None) or "").strip())
     queries, sources = _extract_grounding_metadata(interaction)
 
     seen_urls = {s["url"] for s in sources}
     if not queries:
         queries = [
-            "TAIFEX MIS 即時台指期夜盤／日盤報價",
+            "TradingView + ForexFactory 全球重磅經濟日曆（PCE/CPI/非農/FOMC/GDP/PMI/央行）",
+            "TAIFEX MIS 即時台指期夜盤／日盤報價 + TXO 選擇權大牆",
             "TAIFEX 三大法人選擇權 CALL/PUT 口數×金額 + 十大交易人",
-            "Yahoo Finance (^SOX / ^IXIC / ^GSPC / TSM / NVDA / ^VIX / ^TNX / TWD=X)",
-            "Google News RSS (美股/費半/台積電ADR/台指期/聯準會)",
+            "Yahoo Finance LIVE 盤前盤中 (SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F/DXY/^TNX/^VIX)",
+            "Google News 雙軌即時快訊（總經數據專線 + 美台股專線）",
         ]
     for n in bundle.get("news", []):
         if n.get("url") and n["url"] not in seen_urls:
@@ -330,7 +345,7 @@ def generate_daily_ai_brief(
         "queries_json": json.dumps(queries, ensure_ascii=False),
         "sources_json": json.dumps(sources, ensure_ascii=False),
         "interaction_id": getattr(interaction, "id", None),
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
@@ -352,7 +367,7 @@ def ask_ai_followup(
     live_tx = live_tx_quote if live_tx_quote is not None else fetch_taifex_live_tx_quote()
     macro_text = format_macro_bundle_text(bundle) if bundle else ""
     context_text = build_market_context_snapshot(master_df, stance, live_tx_quote=live_tx, sr_levels=sr_levels)
-    now_tw = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now_tw = datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M")
 
     user_input = (
         f"[目前台北時間 {now_tw}]\n"
@@ -367,7 +382,7 @@ def ask_ai_followup(
         prompt=user_input,
         previous_interaction_id=previous_interaction_id,
     )
-    output_text = (getattr(interaction, "output_text", None) or "").strip()
+    output_text = _fix_cjk_markdown_bold((getattr(interaction, "output_text", None) or "").strip())
     queries, sources = _extract_grounding_metadata(interaction)
 
     seen_urls = {s["url"] for s in sources}

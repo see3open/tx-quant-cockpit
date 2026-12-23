@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -12,6 +12,7 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "taifex.db"
+TZ_TAIPEI = timezone(timedelta(hours=8))
 
 
 def get_connection(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -464,7 +465,7 @@ def upsert_twse_margin_daily(rows: Iterable[Mapping[str, object]], db_path: str 
 
 
 def set_sync_meta(key: str, value: str, db_path: str | Path = DEFAULT_DB_PATH) -> None:
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection(db_path) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)",
@@ -492,7 +493,7 @@ def save_ai_brief(
 ) -> None:
     """Persist generated daily AI brief in SQLite so web loads instantly."""
     init_db(db_path)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection(db_path) as conn:
         conn.execute(
             """

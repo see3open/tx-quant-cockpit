@@ -163,6 +163,16 @@ html, body, [class*="css"] {
     padding: 0.42rem 0.72rem; font-size: 0.78rem; color: #CBD5E1;
     font-variant-numeric: tabular-nums;
 }
+.cal-panel {
+    background: linear-gradient(135deg, #11192D 0%, #0D1424 100%);
+    border: 1px solid #243554; border-radius: 12px; padding: 0.8rem 1rem; margin-bottom: 0.85rem;
+}
+.cal-row {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 0.6rem;
+    padding: 0.44rem 0; border-bottom: 1px dashed rgba(148, 163, 184, 0.16);
+    font-size: 0.8rem; line-height: 1.45;
+}
+.cal-row:last-child { border-bottom: none; padding-bottom: 0.1rem; }
 .stTabs [data-baseweb="tab-list"] {
     gap: 0.35rem; background-color: #101726; padding: 0.3rem;
     border-radius: 10px; border: 1px solid #1E293B;
@@ -207,7 +217,7 @@ def load_cached_live_tx() -> dict[str, Any]:
     return fetch_taifex_live_tx_quote()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def load_cached_macro() -> dict[str, Any]:
     return fetch_live_macro_bundle()
 
@@ -318,6 +328,8 @@ def _us_quote_plain_hint(sym: str, price: float, chg_pct: float) -> str:
         return "恐慌指數偏高（波動大、防急殺）" if price >= 20 else "市場情緒平穩（低於 20）"
     if sym == "^TNX":
         return "美債殖利率偏高（壓抑科技股估值）" if price >= 4.5 else "利率壓力可控"
+    if sym == "DX-Y.NYB":
+        return "美元走強壓抑風險資產與外資買盤" if chg_pct > 0 else "美元轉弱有利資金回流新興市場與台股"
     if sym == "TWD=X":
         return "數字上升＝台幣貶值（外資較易賣超）" if chg_pct > 0 else "數字下降＝台幣升值（利於外資回流）"
     return ""
@@ -553,6 +565,69 @@ with tab1:
             f'</div>',
             unsafe_allow_html=True,
         )
+
+    # Global Macro Economic Calendar Radar (PCE, CPI, NFP, FOMC, GDP, PMI, BOJ, TW)
+    macro_cal = macro_bundle.get("calendar") or {}
+    if macro_cal.get("ok"):
+        cal_sc = float(macro_cal.get("impact_score") or 0.0)
+        cal_col = UP_COLOR if cal_sc > 1.0 else (DOWN_COLOR if cal_sc < -1.0 else AMBER)
+        cal_bg = "rgba(255,83,112,0.14)" if cal_sc > 1.0 else ("rgba(0,212,170,0.14)" if cal_sc < -1.0 else "rgba(245,158,11,0.16)")
+        st.markdown(
+            f'<div class="cal-panel" style="border-left:4px solid {cal_col};">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.2rem;">'
+            f'<span style="font-size:0.88rem;font-weight:700;color:#F8FAFC;">📅 全球重磅總經數據雷達（PCE・CPI・非農・FOMC・GDP・央行）</span>'
+            f'<span class="badge" style="margin:0;background:{cal_bg};color:{cal_col};">總經數據衝擊評分 {cal_sc:+.1f} / ±6</span></div>'
+            f'<div style="font-size:0.81rem;color:#E2E8F0;line-height:1.5;">{macro_cal.get("headline_alert", "")}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        cal_l, cal_r = st.columns([1.25, 1.0])
+        with cal_l:
+            rel_list = macro_cal.get("recent_released") or macro_cal.get("past_48h") or []
+            rel_title = "🔴 過去 24H 剛公布實際值 vs 預期（即時解讀）" if macro_cal.get("recent_released") else "📌 近 48H 已公布重磅數據"
+            rows_html = []
+            for ev in rel_list[:6]:
+                imp_c = DOWN_COLOR if ev["impact_dir"] == "bearish" else (UP_COLOR if ev["impact_dir"] == "bullish" else AMBER)
+                t_bg = "rgba(255,83,112,0.18)" if ev["tier"] == "S" else "rgba(56,189,248,0.16)"
+                t_fg = "#FF8095" if ev["tier"] == "S" else "#38BDF8"
+                rows_html.append(
+                    f'<div class="cal-row">'
+                    f'<div style="flex:1;"><span style="color:#94A3B8;font-family:\'JetBrains Mono\',monospace;">{ev["dt_tw_short"]}</span> '
+                    f'{ev["flag"]} <b style="color:#F8FAFC;">{ev["zh_name"]}</b> '
+                    f'<span style="background:{t_bg};color:{t_fg};padding:0.05rem 0.35rem;border-radius:5px;font-size:0.7rem;font-weight:700;">{ev["tier"]}級</span><br>'
+                    f'<span style="font-size:0.75rem;color:{imp_c};">💡 {ev["plain_impact"]}</span></div>'
+                    f'<div style="text-align:right;white-space:nowrap;font-family:\'JetBrains Mono\',monospace;">'
+                    f'<span style="color:{imp_c};font-weight:700;font-size:0.86rem;">實 {ev["actual_str"]}</span><br>'
+                    f'<span style="color:#94A3B8;font-size:0.73rem;">預 {ev["forecast_str"]}｜前 {ev["previous_str"]}</span></div>'
+                    f'</div>'
+                )
+            body_l = "".join(rows_html) if rows_html else '<div style="font-size:0.8rem;color:#94A3B8;padding:0.4rem 0;">近 48 小時暫無 S/A 級總經數據公布。</div>'
+            st.markdown(
+                f'<div class="cal-panel" style="margin-top:-0.3rem;"><div style="font-weight:700;font-size:0.84rem;color:#F1F5F9;margin-bottom:0.35rem;">{rel_title}</div>{body_l}</div>',
+                unsafe_allow_html=True,
+            )
+        with cal_r:
+            up_list = (macro_cal.get("imminent_24h") or []) + (macro_cal.get("upcoming_14d") or [])
+            rows_r = []
+            for ev in up_list[:6]:
+                is_imm = ev["status"] == "imminent"
+                t_bg = "rgba(245,158,11,0.22)" if is_imm else ("rgba(255,83,112,0.16)" if ev["tier"] == "S" else "rgba(148,163,184,0.16)")
+                t_fg = "#FBBF24" if is_imm else ("#FF8095" if ev["tier"] == "S" else "#CBD5E1")
+                badge_lbl = ev["status_badge"] if is_imm else f"{ev['tier']}級"
+                rows_r.append(
+                    f'<div class="cal-row">'
+                    f'<div style="flex:1;"><span style="color:#94A3B8;font-family:\'JetBrains Mono\',monospace;">{ev["dt_tw_short"]}</span> '
+                    f'{ev["flag"]} <b style="color:#F8FAFC;">{ev["zh_name"]}</b> '
+                    f'<span style="background:{t_bg};color:{t_fg};padding:0.05rem 0.35rem;border-radius:5px;font-size:0.7rem;font-weight:700;">{badge_lbl}</span></div>'
+                    f'<div style="text-align:right;white-space:nowrap;font-family:\'JetBrains Mono\',monospace;font-size:0.75rem;color:#CBD5E1;">'
+                    f'預 <b>{ev["forecast_str"]}</b><br><span style="color:#94A3B8;">前 {ev["previous_str"]}</span></div>'
+                    f'</div>'
+                )
+            body_r = "".join(rows_r) if rows_r else '<div style="font-size:0.8rem;color:#94A3B8;padding:0.4rem 0;">未來 3 週暫無排定事件。</div>'
+            st.markdown(
+                f'<div class="cal-panel" style="margin-top:-0.3rem;"><div style="font-weight:700;font-size:0.84rem;color:#F1F5F9;margin-bottom:0.35rem;">⏰ 未來重磅排程預警（台北時間・慎防雙巴）</div>{body_r}</div>',
+                unsafe_allow_html=True,
+            )
 
     # Full-Spectrum Key Support & Hard-to-Break Resistance Estimates (R2 / R1 / S1 / S2)
     if sr_levels.get("available"):
@@ -1167,21 +1242,21 @@ with tab4:
             )
         st.markdown(f'<div class="macro-strip">{"".join(chips)}</div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="section-title">🤖 Gemini 4 Neon 多空決策白話戰報（美股盤前 LIVE＋買賣權背離＋支撐壓力預估）</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">🤖 Gemini 4 Neon 多空決策白話戰報（全球重磅總經日曆＋美股盤前 LIVE＋買賣權背離＋支撐壓力）</div>', unsafe_allow_html=True)
 
     ai_bar1, ai_bar2 = st.columns([1.85, 1.15])
     with ai_bar1:
         st.markdown(
             f'<div style="background:#111829;border:1px solid #1E2A42;border-radius:10px;padding:0.65rem 0.9rem;font-size:0.85rem;">'
             f'🎯 <b>系統量化初步判定：</b><span style="color:{stance["verdict_color"]};font-weight:700;">{stance["action"]}（{stance["score"]:+.1f}）</span>'
-            f' &nbsp;｜&nbsp; <b>AI 引擎：</b><code>{DEFAULT_GEMINI_MODEL}</code>（永遠聯網美股盤前＋新聞＋夜盤＋支撐壓力）<br>'
-            f'<span style="font-size:0.77rem;color:#94A3B8;">💡 AI 會直接整合 SOXX/NVDA/AMD/TSM/MU/ANT 盤前 LIVE、外資買賣權背離、十大法人與選擇權大牆，給出多空策略與 R2/R1/S1/S2 攻防點位。</span></div>',
+            f' &nbsp;｜&nbsp; <b>AI 引擎：</b><code>{DEFAULT_GEMINI_MODEL}</code>（永遠聯網總經日曆＋美股盤前＋新聞＋夜盤）<br>'
+            f'<span style="font-size:0.77rem;color:#94A3B8;">💡 自動納入 PCE/CPI/非農/FOMC/GDP/央行實際值 vs 預期值、美股 LIVE、外資買賣權背離與選擇權大牆。</span></div>',
             unsafe_allow_html=True,
         )
     with ai_bar2:
         st.markdown("<div style='height:0.2rem;'></div>", unsafe_allow_html=True)
         run_brief_btn = st.button(
-            "✨ 生成最新【多空＋支撐壓力】AI 戰報",
+            "✨ 生成最新【總經＋多空＋支撐壓力】AI 戰報",
             type="primary",
             width="stretch",
             disabled=not bool(active_gemini_key),
@@ -1190,8 +1265,29 @@ with tab4:
     if not active_gemini_key:
         st.info("尚未偵測到 `GEMINI_API_KEY`。請於左側欄或 Streamlit Cloud Secrets 填入您的 Google AI Studio Key。")
 
-    if run_brief_btn and active_gemini_key:
-        with st.spinner(f"正在抓最新美股盤前 LIVE、台指夜盤、選擇權大牆，並呼叫 {DEFAULT_GEMINI_MODEL} 產出戰報..."):
+    # Automatic Stale-Brief Detection when a new S/A-tier macro event (PCE/CPI/NFP/FOMC) just dropped!
+    pre_cached_brief = st.session_state.get("ai_brief_live") or get_latest_ai_brief(db_path=DEFAULT_DB_PATH)
+    latest_macro_ts = str((macro_bundle.get("calendar") or {}).get("latest_release_ts") or "")
+    brief_created_at = str((pre_cached_brief or {}).get("created_at") or "")
+    is_brief_stale_after_macro = bool(latest_macro_ts and brief_created_at and latest_macro_ts > brief_created_at)
+
+    auto_trigger_stale = False
+    if is_brief_stale_after_macro:
+        if active_gemini_key and st.session_state.get("auto_macro_refresh_ts") != latest_macro_ts:
+            auto_trigger_stale = True
+            st.session_state["auto_macro_refresh_ts"] = latest_macro_ts
+        else:
+            st.warning(
+                f"🚨 偵測到最新重磅總經數據已於 `{latest_macro_ts}` 公布，但快取戰報產出於 `{brief_created_at}` 尚未納入！請點擊上方按鈕重新生成最新戰報。"
+            )
+
+    if (run_brief_btn or auto_trigger_stale) and active_gemini_key:
+        spin_msg = (
+            f"偵測到 {latest_macro_ts} 新公布重磅總經數據，正在自動重跑最新 AI 戰報..."
+            if auto_trigger_stale
+            else f"正在抓最新全球總經日曆、美股盤前 LIVE、台指夜盤、選擇權大牆，並呼叫 {DEFAULT_GEMINI_MODEL} 產出戰報..."
+        )
+        with st.spinner(spin_msg):
             try:
                 fresh_macro = fetch_live_macro_bundle()
                 fresh_live_tx = fetch_taifex_live_tx_quote()
@@ -1274,8 +1370,8 @@ with tab4:
     quick_question = None
     if qp1.button("⚖️ 白話解讀今天外資賣 Put 金額翻正代表什麼？", width="stretch", disabled=not bool(active_gemini_key)):
         quick_question = "請用最淺顯的白話解釋今天外資選擇權 CALL 與 PUT 的口數和金額變化（特別是賣 Put 金額與買進賣權避險），告訴我這是真支撐還是假撐盤？"
-    if qp2.button("🎯 一句話告訴我現在該做多、做空還是空手？", width="stretch", disabled=not bool(active_gemini_key)):
-        quick_question = "綜合目前外資期貨、外資選擇權買賣權、十大特定法人、散戶多空比與即時夜盤美股，直接告訴我現在該偏多、偏空還是觀望？轉折確認點在哪？"
+    if qp2.button("📅 白話解讀剛公布的重磅總經（PCE/CPI/非農）與未來事件", width="stretch", disabled=not bool(active_gemini_key)):
+        quick_question = "請根據過去 24 小時最新公布的全球重磅總經數據（實際值 vs 預期值）以及未來兩週即將公布的重磅事件，白話解讀對 Fed 利率、美股科技股與台指期的多空衝擊！"
     if qp3.button("🧱 檢核今日強力支撐與難突破壓力點位＋美股盤前衝擊", width="stretch", disabled=not bool(active_gemini_key)):
         quick_question = "請結合目前美股盤前 LIVE 個股（SOXX/NVDA/AMD/TSM/MU/ANT）、台指夜盤、選擇權 CALL/PUT 大牆與外資成本，評估今天哪一個支撐最穩、哪一個壓力最難突破，明天容易怎麼走？"
 

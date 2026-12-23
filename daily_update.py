@@ -118,6 +118,9 @@ def main() -> int:
     )
 
     report = format_daily_report(master, stance)
+    cal = macro.get("calendar") or {}
+    if cal.get("ok"):
+        report += f"\n• 📅 重磅總經雷達：{cal.get('headline_alert', '')}"
     if sr_levels.get("available"):
         report += (
             f"\n• 🧱 強力壓力(難突破 R2)：{sr_levels['R2']['price']:,.0f} ({sr_levels['R2']['dist_pts']:+,.0f}點)"
@@ -133,7 +136,7 @@ def main() -> int:
             print("[AI 戰報略過] 未設定 GEMINI_API_KEY。")
         else:
             try:
-                print(f"[Gemini] 優先使用 {DEFAULT_GEMINI_MODEL} + 買賣權 + LIVE美股盤前 + 支撐壓力 產生多空戰報...")
+                print(f"[Gemini] 優先使用 {DEFAULT_GEMINI_MODEL} + 全球總經日曆(PCE/CPI/非農) + 買賣權 + LIVE美股盤前 + 支撐壓力 產生多空戰報...")
                 ai_res = generate_daily_ai_brief(
                     master,
                     stance,
