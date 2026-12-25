@@ -1,12 +1,13 @@
-"""Official TAIFEX & TWSE data fetchers with encoding detection, chunking, and incremental sync."""
+"""Official TAIFEX & TWSE data fetchers with OpenAPI-first sync, FinMind backfill, and live quote fallback."""
 
 from __future__ import annotations
 
 import csv
 import io
 import logging
+import os
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -32,14 +33,39 @@ from core.db import (
 
 logger = logging.getLogger(__name__)
 
+TZ_TAIPEI = timezone(timedelta(hours=8))
+
+# Official TAIFEX OpenAPI v1 (primary daily sync — JSON REST, unaffected by www.taifex.com.tw browser challenge)
+TAIFEX_OPENAPI_INST_FUT_URL = (
+    "https://openapi.taifex.com.tw/v1/"
+    "MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate"
+)
+TAIFEX_OPENAPI_INST_OPT_URL = (
+    "https://openapi.taifex.com.tw/v1/"
+    "MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate"
+)
+TAIFEX_OPENAPI_LARGE_TRADER_URL = "https://openapi.taifex.com.tw/v1/OpenInterestOfLargeTradersFutures"
+TAIFEX_OPENAPI_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
+TAIFEX_OPENAPI_OPT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportOpt"
+
+# Legacy TAIFEX web CSV download endpoints (kept as optional fallback when not behind Cloudflare challenge)
 TAIFEX_INST_FUT_URL = "https://www.taifex.com.tw/cht/3/futContractsDateDown"
 TAIFEX_INST_OPT_URL = "https://www.taifex.com.tw/cht/3/callsAndPutsDateDown"
 TAIFEX_OPT_DAILY_URL = "https://www.taifex.com.tw/cht/3/dlOptDataDown"
 TAIFEX_LARGE_TRADER_URL = "https://www.taifex.com.tw/cht/3/largeTraderFutDown"
-TAIFEX_OPENAPI_FUT_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
 TAIFEX_DAILY_FUT_URL = "https://www.taifex.com.tw/cht/3/dlFutDataDown"
 TAIFEX_MIS_QUOTE_URL = "https://mis.taifex.com.tw/futures/api/getQuoteList"
 
+# FinMind public REST API (multi-day historical TAIFEX backfill fallback)
+FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
+
+# Public live TX futures quote fallbacks when mis.taifex.com.tw is behind Cloudflare challenge
+YAHOO_TW_TX_QUOTE_URL = (
+    "https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.stockList;symbols=WTX%26"
+)
+TRADINGVIEW_FUTURES_SCAN_URL = "https://scanner.tradingview.com/futures/scan"
+
+# Official TWSE RWD JSON endpoints
 TWSE_MI_5MINS_HIST_URL = "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST"
 TWSE_FMTQIK_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK"
 TWSE_BFI82U_URL = "https://www.twse.com.tw/rwd/zh/fund/BFI82U"
@@ -54,11 +80,23 @@ PRODUCT_NAME_MAP = {
     "微型台指期貨": "TMF",
 }
 
+PRODUCT_CODE_TO_NAME = {
+    "TX": "臺股期貨",
+    "MTX": "小型臺指期貨",
+    "TMF": "微型臺指期貨",
+}
+
 INVESTOR_NAME_MAP = {
     "外資及陸資": "foreign",
     "外資": "foreign",
     "投信": "trust",
     "自營商": "dealer",
+}
+
+INVESTOR_CODE_TO_NAME = {
+    "foreign": "外資及陸資",
+    "trust": "投信",
+    "dealer": "自營商",
 }
 
 TARGET_CONTRACTS = ("TX", "MTX", "TMF")
@@ -70,6 +108,10 @@ DEFAULT_HEADERS = {
     ),
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
+
+
+class TaifexLegacyBlockedError(RuntimeError):
+    """Raised when legacy www.taifex.com.tw or mis.taifex.com.tw returns a Cloudflare anti-bot challenge."""
 
 
 def build_session() -> requests.Session:
@@ -86,6 +128,24 @@ def build_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def _is_cloudflare_challenge(resp: requests.Response) -> bool:
+    """Detect Cloudflare Managed Challenge / Turnstile interstitial responses."""
+    if resp.status_code not in (403, 503):
+        return False
+    server = (resp.headers.get("Server") or "").lower()
+    cf_mitigated = any(k.lower() == "cf-mitigated" for k in resp.headers)
+    head = resp.text[:600].lower()
+    return cf_mitigated or "just a moment" in head or ("cloudflare" in server and "<html" in head)
+
+
+def _raise_for_taifex_response(resp: requests.Response) -> None:
+    if _is_cloudflare_challenge(resp):
+        raise TaifexLegacyBlockedError(
+            f"TAIFEX 舊版網頁端點啟用 Cloudflare 驗證 (HTTP {resp.status_code}): {resp.url}"
+        )
+    resp.raise_for_status()
 
 
 def _decode_taifex_bytes(raw: bytes) -> str:
@@ -137,7 +197,7 @@ def _parse_float(val: object) -> float | None:
 
 
 def _norm_slash_date(raw_date: str) -> str | None:
-    """Convert '2026/12/15' or '20261215' to '2026-12-15'."""
+    """Convert '2026/12/15', '115/12/15', '20261215', or '2026-12-15' to '2026-12-15'."""
     s = str(raw_date).strip()
     if not s:
         return None
@@ -180,8 +240,257 @@ def _month_starts(start_dt: date, end_dt: date) -> list[date]:
     return months
 
 
+def _filter_by_end_date(rows: list[dict[str, object]], max_date_iso: str) -> list[dict[str, object]]:
+    return [r for r in rows if str(r.get("trade_date", "")) <= max_date_iso]
+
+
 # ---------------------------------------------------------------------------
-# 1. TAIFEX 三大法人期貨分商品日報
+# 1. TAIFEX Official OpenAPI v1 Fetchers (Primary — Latest Trading Day JSON)
+# ---------------------------------------------------------------------------
+
+def fetch_taifex_openapi_inst_fut(
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Fetch latest trading day TAIFEX institutional futures report via Official OpenAPI v1."""
+    sess = session or build_session()
+    resp = sess.get(TAIFEX_OPENAPI_INST_FUT_URL, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+
+    results: list[dict[str, object]] = []
+    for item in data:
+        product_name = str(item.get("ContractCode", "")).strip()
+        product_code = PRODUCT_NAME_MAP.get(product_name)
+        if not product_code:
+            continue
+        investor_name = str(item.get("Item", "")).strip()
+        investor_code = INVESTOR_NAME_MAP.get(investor_name)
+        if not investor_code:
+            continue
+        trade_date = _norm_slash_date(str(item.get("Date", "")))
+        if not trade_date:
+            continue
+
+        results.append(
+            {
+                "trade_date": trade_date,
+                "product_code": product_code,
+                "product_name": product_name,
+                "investor_code": investor_code,
+                "investor_name": investor_name,
+                "long_trade_vol": _parse_int(item.get("TradingVolume(Long)")),
+                "long_trade_val": _parse_int(item.get("TradingValue(Long)(Thousands)")),
+                "short_trade_vol": _parse_int(item.get("TradingVolume(Short)")),
+                "short_trade_val": _parse_int(item.get("TradingValue(Short)(Thousands)")),
+                "net_trade_vol": _parse_int(item.get("TradingVolume(Net)")),
+                "net_trade_val": _parse_int(item.get("TradingValue(Net)(Thousands)")),
+                "long_oi": _parse_int(item.get("OpenInterest(Long)")),
+                "long_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Long)(Thousands)")),
+                "short_oi": _parse_int(item.get("OpenInterest(Short)")),
+                "short_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Short)(Thousands)")),
+                "net_oi": _parse_int(item.get("OpenInterest(Net)")),
+                "net_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Net)(Thousands)")),
+            }
+        )
+    return results
+
+
+def fetch_taifex_openapi_inst_opt(
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Fetch latest trading day TAIFEX institutional TXO CALL/PUT report via Official OpenAPI v1."""
+    sess = session or build_session()
+    resp = sess.get(TAIFEX_OPENAPI_INST_OPT_URL, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+
+    results: list[dict[str, object]] = []
+    for item in data:
+        product_name = str(item.get("ContractCode", "")).strip()
+        if product_name not in ("臺指選擇權", "台指選擇權"):
+            continue
+        opt_type = str(item.get("CallPut", "")).strip().upper()
+        if opt_type not in ("CALL", "PUT"):
+            continue
+        investor_name = str(item.get("Item", "")).strip()
+        investor_code = INVESTOR_NAME_MAP.get(investor_name)
+        if not investor_code:
+            continue
+        trade_date = _norm_slash_date(str(item.get("Date", "")))
+        if not trade_date:
+            continue
+
+        results.append(
+            {
+                "trade_date": trade_date,
+                "option_type": opt_type,
+                "investor_code": investor_code,
+                "investor_name": investor_name,
+                "buy_trade_vol": _parse_int(item.get("TradingVolume(Long)")),
+                "buy_trade_val": _parse_int(item.get("TradingValue(Long)(Thousands)")),
+                "sell_trade_vol": _parse_int(item.get("TradingVolume(Short)")),
+                "sell_trade_val": _parse_int(item.get("TradingValue(Short)(Thousands)")),
+                "net_trade_vol": _parse_int(item.get("TradingVolume(Net)")),
+                "net_trade_val": _parse_int(item.get("TradingValue(Net)(Thousands)")),
+                "buy_oi": _parse_int(item.get("OpenInterest(Long)")),
+                "buy_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Long)(Thousands)")),
+                "sell_oi": _parse_int(item.get("OpenInterest(Short)")),
+                "sell_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Short)(Thousands)")),
+                "net_oi": _parse_int(item.get("OpenInterest(Net)")),
+                "net_oi_val": _parse_int(item.get("ContractValueofOpenInterest(Net)(Thousands)")),
+            }
+        )
+    return results
+
+
+def _finalize_large_trader_records(
+    raw_by_date: dict[str, dict[str, object]],
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    for _td, rec in sorted(raw_by_date.items()):
+        monthly_map: dict[str, dict[str, int]] = rec.pop("_monthly", {})  # type: ignore[assignment]
+        if monthly_map:
+            nearest_month = sorted(monthly_map.keys())[0]
+            rec["near_month"] = nearest_month
+            rec["top10_near_net"] = monthly_map[nearest_month].get("0", 0)
+            rec["spec_near_net"] = monthly_map[nearest_month].get("1", 0)
+        rec["nonspec_near_net"] = int(rec["top10_near_net"]) - int(rec["spec_near_net"])
+        rec["nonspec_all_net"] = int(rec["top10_all_net"]) - int(rec["spec_all_net"])
+        rec["top10_far_net"] = int(rec["top10_all_net"]) - int(rec["top10_near_net"])
+        rec["spec_far_net"] = int(rec["spec_all_net"]) - int(rec["spec_near_net"])
+        rec["nonspec_far_net"] = int(rec["nonspec_all_net"]) - int(rec["nonspec_near_net"])
+        results.append(rec)
+    return results
+
+
+def fetch_taifex_openapi_large_traders(
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Fetch latest trading day TX Top-10 large traders OI via Official OpenAPI v1."""
+    sess = session or build_session()
+    resp = sess.get(TAIFEX_OPENAPI_LARGE_TRADER_URL, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+
+    by_date: dict[str, dict[str, object]] = {}
+    for item in data:
+        if str(item.get("Contract", "")).strip() != "TX":
+            continue
+        trade_date = _norm_slash_date(str(item.get("Date", "")))
+        if not trade_date:
+            continue
+        month_code = str(item.get("SettlementMonth", "")).strip()
+        trader_type = str(item.get("TypeOfTraders", "")).strip()
+        if trader_type not in ("0", "1"):
+            continue
+        net_10 = _parse_int(item.get("Top10Buy")) - _parse_int(item.get("Top10Sell"))
+        mkt_oi = _parse_int(item.get("OIOfMarket"))
+
+        rec = by_date.setdefault(
+            trade_date,
+            {
+                "trade_date": trade_date,
+                "near_month": None,
+                "top10_near_net": 0,
+                "spec_near_net": 0,
+                "nonspec_near_net": 0,
+                "top10_all_net": 0,
+                "spec_all_net": 0,
+                "nonspec_all_net": 0,
+                "top10_far_net": 0,
+                "spec_far_net": 0,
+                "nonspec_far_net": 0,
+                "market_oi_all": 0,
+                "_monthly": {},
+            },
+        )
+        # OpenAPI uses "999912" (legacy CSV used "999999") for all-months total
+        if month_code.startswith("9999"):
+            if trader_type == "0":
+                rec["top10_all_net"] = net_10
+                rec["market_oi_all"] = mkt_oi
+            else:
+                rec["spec_all_net"] = net_10
+        elif len(month_code) == 6 and month_code.isdigit() and month_code != "666666":
+            monthly_map: dict[str, dict[str, int]] = rec["_monthly"]  # type: ignore[assignment]
+            monthly_map.setdefault(month_code, {})[trader_type] = net_10
+
+    return _finalize_large_trader_records(by_date)
+
+
+def _aggregate_txo_oi_walls(
+    rows_by_date: dict[str, list[tuple[str, str, int, int]]],
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    for trade_date_iso, all_rows in sorted(rows_by_date.items()):
+        if not all_rows:
+            continue
+        months_seen = {cm for cm, _, _, _ in all_rows}
+        near_expiries = set(sorted(months_seen)[:2])
+        total_oi: dict[tuple[str, int], int] = {}
+        near_oi: dict[tuple[str, int], int] = {}
+        for cm, opt_type, strike, oi in all_rows:
+            key = (opt_type, strike)
+            total_oi[key] = total_oi.get(key, 0) + oi
+            if cm in near_expiries:
+                near_oi[key] = near_oi.get(key, 0) + oi
+
+        for (opt_type, strike), oi_sum in sorted(total_oi.items()):
+            if oi_sum >= 200:
+                results.append(
+                    {
+                        "trade_date": trade_date_iso,
+                        "option_type": opt_type,
+                        "strike": strike,
+                        "oi": oi_sum,
+                        "near_oi": near_oi.get((opt_type, strike), 0),
+                    }
+                )
+    return results
+
+
+def fetch_taifex_openapi_txo_oi_walls(
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Fetch latest trading day TXO strike-by-strike OI walls via Official OpenAPI v1."""
+    sess = session or build_session()
+    resp = sess.get(TAIFEX_OPENAPI_OPT_URL, timeout=45)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+
+    rows_by_date: dict[str, list[tuple[str, str, int, int]]] = {}
+    for item in data:
+        if str(item.get("Contract", "")).strip() != "TXO":
+            continue
+        if str(item.get("TradingSession", "")).strip() != "一般":
+            continue
+        trade_date = _norm_slash_date(str(item.get("Date", "")))
+        if not trade_date:
+            continue
+        cm = str(item.get("ContractMonth(Week)", "")).strip()
+        cp_raw = str(item.get("CallPut", "")).strip()
+        opt_type = "CALL" if cp_raw == "買權" else ("PUT" if cp_raw == "賣權" else "")
+        if not opt_type or not cm:
+            continue
+        strike_f = _parse_float(item.get("StrikePrice"))
+        oi = _parse_int(item.get("OpenInterest"))
+        if strike_f is None or oi <= 0:
+            continue
+        rows_by_date.setdefault(trade_date, []).append((cm, opt_type, int(round(strike_f)), oi))
+
+    return _aggregate_txo_oi_walls(rows_by_date)
+
+
+# ---------------------------------------------------------------------------
+# 2. Legacy TAIFEX CSV Fetchers (Optional Fallback When Not Cloudflare-Blocked)
 # ---------------------------------------------------------------------------
 
 def fetch_taifex_inst_fut(
@@ -190,7 +499,7 @@ def fetch_taifex_inst_fut(
     session: requests.Session | None = None,
     sleep_sec: float = 1.0,
 ) -> list[dict[str, object]]:
-    """Fetch TAIFEX institutional futures daily report in <=28-day chunks."""
+    """Fetch TAIFEX institutional futures daily report in <=28-day chunks via legacy CSV endpoint."""
     sess = session or build_session()
     results: list[dict[str, object]] = []
     chunks = _date_chunks(start_dt, end_dt, max_days=28)
@@ -201,7 +510,7 @@ def fetch_taifex_inst_fut(
             "queryEndDate": c_end.strftime("%Y/%m/%d"),
         }
         resp = sess.post(TAIFEX_INST_FUT_URL, data=payload, timeout=30)
-        resp.raise_for_status()
+        _raise_for_taifex_response(resp)
         text = _decode_taifex_bytes(resp.content)
         if not _is_html_or_empty(text):
             reader = csv.DictReader(io.StringIO(text))
@@ -250,17 +559,13 @@ def fetch_taifex_inst_fut(
     return results
 
 
-# ---------------------------------------------------------------------------
-# 1B. TAIFEX 三大法人選擇權買賣權分商品日報 (TXO CALL & PUT 口數與金額)
-# ---------------------------------------------------------------------------
-
 def fetch_taifex_inst_opt(
     start_dt: date,
     end_dt: date,
     session: requests.Session | None = None,
     sleep_sec: float = 1.0,
 ) -> list[dict[str, object]]:
-    """Fetch TAIFEX institutional TXO CALL/PUT daily report in <=28-day chunks."""
+    """Fetch TAIFEX institutional TXO CALL/PUT daily report in <=28-day chunks via legacy CSV endpoint."""
     sess = session or build_session()
     results: list[dict[str, object]] = []
     chunks = _date_chunks(start_dt, end_dt, max_days=28)
@@ -271,7 +576,7 @@ def fetch_taifex_inst_opt(
             "queryEndDate": c_end.strftime("%Y/%m/%d"),
         }
         resp = sess.post(TAIFEX_INST_OPT_URL, data=payload, timeout=30)
-        resp.raise_for_status()
+        _raise_for_taifex_response(resp)
         text = _decode_taifex_bytes(resp.content)
         if not _is_html_or_empty(text):
             reader = csv.DictReader(io.StringIO(text))
@@ -321,17 +626,13 @@ def fetch_taifex_inst_opt(
     return results
 
 
-# ---------------------------------------------------------------------------
-# 1C. TAIFEX 台指期十大交易人未平倉日報 (前十大 / 特定法人 / 非特法)
-# ---------------------------------------------------------------------------
-
 def fetch_taifex_large_traders(
     start_dt: date,
     end_dt: date,
     session: requests.Session | None = None,
     sleep_sec: float = 1.0,
 ) -> list[dict[str, object]]:
-    """Fetch TAIFEX Top-10 large traders TX open interest (near month vs all months)."""
+    """Fetch TAIFEX Top-10 large traders TX open interest via legacy CSV endpoint."""
     sess = session or build_session()
     by_date: dict[str, dict[str, object]] = {}
     chunks = _date_chunks(start_dt, end_dt, max_days=28)
@@ -342,7 +643,7 @@ def fetch_taifex_large_traders(
             "queryEndDate": c_end.strftime("%Y/%m/%d"),
         }
         resp = sess.post(TAIFEX_LARGE_TRADER_URL, data=payload, timeout=30)
-        resp.raise_for_status()
+        _raise_for_taifex_response(resp)
         text = _decode_taifex_bytes(resp.content)
         if not _is_html_or_empty(text):
             reader = csv.DictReader(io.StringIO(text))
@@ -379,44 +680,29 @@ def fetch_taifex_large_traders(
                         "spec_far_net": 0,
                         "nonspec_far_net": 0,
                         "market_oi_all": 0,
+                        "_monthly": {},
                     },
                 )
-                if month_code == "999999":
+                if month_code.startswith("9999"):
                     if trader_type == "0":
                         rec["top10_all_net"] = net_10
                         rec["market_oi_all"] = mkt_oi
                     else:
                         rec["spec_all_net"] = net_10
                 elif len(month_code) == 6 and month_code.isdigit() and month_code != "666666":
-                    # Near monthly contract (YYYYMM)
-                    rec["near_month"] = month_code
-                    if trader_type == "0":
-                        rec["top10_near_net"] = net_10
-                    else:
-                        rec["spec_near_net"] = net_10
+                    monthly_map: dict[str, dict[str, int]] = rec["_monthly"]  # type: ignore[assignment]
+                    monthly_map.setdefault(month_code, {})[trader_type] = net_10
         if idx < len(chunks) - 1 and sleep_sec > 0:
             time.sleep(sleep_sec)
 
-    results: list[dict[str, object]] = []
-    for td, rec in sorted(by_date.items()):
-        rec["nonspec_near_net"] = int(rec["top10_near_net"]) - int(rec["spec_near_net"])
-        rec["nonspec_all_net"] = int(rec["top10_all_net"]) - int(rec["spec_all_net"])
-        rec["top10_far_net"] = int(rec["top10_all_net"]) - int(rec["top10_near_net"])
-        rec["spec_far_net"] = int(rec["spec_all_net"]) - int(rec["spec_near_net"])
-        rec["nonspec_far_net"] = int(rec["nonspec_all_net"]) - int(rec["nonspec_near_net"])
-        results.append(rec)
-    return results
+    return _finalize_large_trader_records(by_date)
 
-
-# ---------------------------------------------------------------------------
-# 1D. TAIFEX 臺指選擇權 (TXO) 各履約價未平倉牆 (CALL 壓力牆 / PUT 支撐地板)
-# ---------------------------------------------------------------------------
 
 def fetch_taifex_txo_oi_walls(
     target_date_iso: str,
     session: requests.Session | None = None,
 ) -> list[dict[str, object]]:
-    """Fetch TXO strike-by-strike CALL & PUT Open Interest for a single trading date."""
+    """Fetch TXO strike-by-strike CALL & PUT Open Interest for a single trading date via legacy CSV."""
     sess = session or build_session()
     dt_slash = target_date_iso.replace("-", "/")
     payload = {
@@ -426,17 +712,13 @@ def fetch_taifex_txo_oi_walls(
         "queryEndDate": dt_slash,
     }
     resp = sess.post(TAIFEX_OPT_DAILY_URL, data=payload, timeout=30)
-    resp.raise_for_status()
+    _raise_for_taifex_response(resp)
     text = _decode_taifex_bytes(resp.content)
     if _is_html_or_empty(text):
         return []
 
     reader = csv.DictReader(io.StringIO(text))
-    total_oi: dict[tuple[str, int], int] = {}
-    near_oi: dict[tuple[str, int], int] = {}
-    all_rows: list[tuple[str, str, int, int]] = []
-    months_seen: set[str] = set()
-
+    rows_by_date: dict[str, list[tuple[str, str, int, int]]] = {}
     for raw_row in reader:
         row = {
             (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
@@ -454,38 +736,242 @@ def fetch_taifex_txo_oi_walls(
         oi = _parse_int(row.get("未沖銷契約數"))
         if strike_f is None or oi <= 0:
             continue
-        strike = int(round(strike_f))
-        months_seen.add(cm)
-        all_rows.append((cm, opt_type, strike, oi))
+        rows_by_date.setdefault(target_date_iso, []).append((cm, opt_type, int(round(strike_f)), oi))
 
-    if not all_rows:
-        return []
-
-    # Identify nearest 2 active expiry codes (weekly + front monthly) for near_oi focus
-    near_expiries = set(sorted(months_seen)[:2])
-    for cm, opt_type, strike, oi in all_rows:
-        key = (opt_type, strike)
-        total_oi[key] = total_oi.get(key, 0) + oi
-        if cm in near_expiries:
-            near_oi[key] = near_oi.get(key, 0) + oi
-
-    results: list[dict[str, object]] = []
-    for (opt_type, strike), oi_sum in sorted(total_oi.items()):
-        if oi_sum >= 200:  # Filter negligible noise strikes to keep SQLite tiny & fast
-            results.append(
-                {
-                    "trade_date": target_date_iso,
-                    "option_type": opt_type,
-                    "strike": strike,
-                    "oi": oi_sum,
-                    "near_oi": near_oi.get((opt_type, strike), 0),
-                }
-            )
-    return results
+    return _aggregate_txo_oi_walls(rows_by_date)
 
 
 # ---------------------------------------------------------------------------
-# 2. TAIFEX 期貨每日行情 (OpenAPI + dlFutDataDown)
+# 3. FinMind Historical Multi-Day Backfill Fetchers (Public REST API Fallback)
+# ---------------------------------------------------------------------------
+
+def _finmind_query(
+    dataset: str,
+    data_id: str,
+    start_dt: date,
+    end_dt: date,
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Query FinMind public v4 REST API (works without token; optionally uses FINMIND_API_TOKEN)."""
+    sess = session or build_session()
+    params = {
+        "dataset": dataset,
+        "data_id": data_id,
+        "start_date": start_dt.isoformat(),
+        "end_date": end_dt.isoformat(),
+    }
+    headers: dict[str, str] = {}
+    token = (os.getenv("FINMIND_API_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    resp = sess.get(FINMIND_API_URL, params=params, headers=headers or None, timeout=30)
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("status") not in (200, "200") and payload.get("msg") != "success":
+        raise RuntimeError(f"FinMind {dataset}({data_id}) error: {payload.get('msg')}")
+    data = payload.get("data") or []
+    return data if isinstance(data, list) else []
+
+
+def fetch_finmind_inst_fut(
+    start_dt: date,
+    end_dt: date,
+    contracts: tuple[str, ...] = TARGET_CONTRACTS,
+    session: requests.Session | None = None,
+    sleep_sec: float = 0.4,
+) -> list[dict[str, object]]:
+    """Backfill historical TAIFEX institutional futures (TX/MTX/TMF) from FinMind public API."""
+    sess = session or build_session()
+    results: list[dict[str, object]] = []
+    for idx, cid in enumerate(contracts):
+        rows = _finmind_query("TaiwanFuturesInstitutionalInvestors", cid, start_dt, end_dt, session=sess)
+        for item in rows:
+            investor_raw = str(item.get("institutional_investors", "")).strip()
+            investor_code = INVESTOR_NAME_MAP.get(investor_raw)
+            if not investor_code:
+                continue
+            trade_date = _norm_slash_date(str(item.get("date", "")))
+            if not trade_date:
+                continue
+            l_vol = _parse_int(item.get("long_deal_volume"))
+            l_val = _parse_int(item.get("long_deal_amount"))
+            s_vol = _parse_int(item.get("short_deal_volume"))
+            s_val = _parse_int(item.get("short_deal_amount"))
+            l_oi = _parse_int(item.get("long_open_interest_balance_volume"))
+            l_oi_val = _parse_int(item.get("long_open_interest_balance_amount"))
+            s_oi = _parse_int(item.get("short_open_interest_balance_volume"))
+            s_oi_val = _parse_int(item.get("short_open_interest_balance_amount"))
+
+            results.append(
+                {
+                    "trade_date": trade_date,
+                    "product_code": cid,
+                    "product_name": PRODUCT_CODE_TO_NAME.get(cid, cid),
+                    "investor_code": investor_code,
+                    "investor_name": INVESTOR_CODE_TO_NAME.get(investor_code, investor_raw),
+                    "long_trade_vol": l_vol,
+                    "long_trade_val": l_val,
+                    "short_trade_vol": s_vol,
+                    "short_trade_val": s_val,
+                    "net_trade_vol": l_vol - s_vol,
+                    "net_trade_val": l_val - s_val,
+                    "long_oi": l_oi,
+                    "long_oi_val": l_oi_val,
+                    "short_oi": s_oi,
+                    "short_oi_val": s_oi_val,
+                    "net_oi": l_oi - s_oi,
+                    "net_oi_val": l_oi_val - s_oi_val,
+                }
+            )
+        if idx < len(contracts) - 1 and sleep_sec > 0:
+            time.sleep(sleep_sec)
+    return results
+
+
+def fetch_finmind_inst_opt(
+    start_dt: date,
+    end_dt: date,
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Backfill historical TAIFEX institutional TXO CALL/PUT report from FinMind public API."""
+    sess = session or build_session()
+    rows = _finmind_query("TaiwanOptionInstitutionalInvestors", "TXO", start_dt, end_dt, session=sess)
+    results: list[dict[str, object]] = []
+    for item in rows:
+        cp_raw = str(item.get("call_put", "")).strip()
+        if cp_raw in ("買權", "CALL", "call"):
+            opt_type = "CALL"
+        elif cp_raw in ("賣權", "PUT", "put"):
+            opt_type = "PUT"
+        else:
+            continue
+        investor_raw = str(item.get("institutional_investors", "")).strip()
+        investor_code = INVESTOR_NAME_MAP.get(investor_raw)
+        if not investor_code:
+            continue
+        trade_date = _norm_slash_date(str(item.get("date", "")))
+        if not trade_date:
+            continue
+
+        b_vol = _parse_int(item.get("long_deal_volume"))
+        b_val = _parse_int(item.get("long_deal_amount"))
+        s_vol = _parse_int(item.get("short_deal_volume"))
+        s_val = _parse_int(item.get("short_deal_amount"))
+        b_oi = _parse_int(item.get("long_open_interest_balance_volume"))
+        b_oi_val = _parse_int(item.get("long_open_interest_balance_amount"))
+        s_oi = _parse_int(item.get("short_open_interest_balance_volume"))
+        s_oi_val = _parse_int(item.get("short_open_interest_balance_amount"))
+
+        results.append(
+            {
+                "trade_date": trade_date,
+                "option_type": opt_type,
+                "investor_code": investor_code,
+                "investor_name": INVESTOR_CODE_TO_NAME.get(investor_code, investor_raw),
+                "buy_trade_vol": b_vol,
+                "buy_trade_val": b_val,
+                "sell_trade_vol": s_vol,
+                "sell_trade_val": s_val,
+                "net_trade_vol": b_vol - s_vol,
+                "net_trade_val": b_val - s_val,
+                "buy_oi": b_oi,
+                "buy_oi_val": b_oi_val,
+                "sell_oi": s_oi,
+                "sell_oi_val": s_oi_val,
+                "net_oi": b_oi - s_oi,
+                "net_oi_val": b_oi_val - s_oi_val,
+            }
+        )
+    return results
+
+
+def fetch_finmind_daily_futures(
+    start_dt: date,
+    end_dt: date,
+    contracts: tuple[str, ...] = TARGET_CONTRACTS,
+    session: requests.Session | None = None,
+    sleep_sec: float = 0.4,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Backfill historical TAIFEX daily futures (一般 & 盤後) from FinMind public API."""
+    sess = session or build_session()
+    contract_rows: list[dict[str, object]] = []
+    night_rows: list[dict[str, object]] = []
+
+    for idx, cid in enumerate(contracts):
+        rows = _finmind_query("TaiwanFuturesDaily", cid, start_dt, end_dt, session=sess)
+        for item in rows:
+            session_raw = str(item.get("trading_session", "")).strip()
+            if session_raw not in ("position", "after_market"):
+                continue
+            c_month = str(item.get("contract_date", "")).strip()
+            if not c_month or "/" in c_month:
+                continue
+            trade_date = _norm_slash_date(str(item.get("date", "")))
+            if not trade_date:
+                continue
+            vol = _parse_int(item.get("volume"))
+            oi = _parse_int(item.get("open_interest"))
+            o_px = _parse_float(item.get("open"))
+            h_px = _parse_float(item.get("max"))
+            l_px = _parse_float(item.get("min"))
+            c_px = _parse_float(item.get("close"))
+            s_px = _parse_float(item.get("settlement_price"))
+            if vol == 0 and (o_px == 0.0 and c_px == 0.0):
+                o_px = h_px = l_px = c_px = None
+            if s_px is not None and s_px <= 0.0:
+                s_px = None
+
+            row_obj = {
+                "trade_date": trade_date,
+                "contract": cid,
+                "contract_month": c_month,
+                "open": o_px,
+                "high": h_px,
+                "low": l_px,
+                "close": c_px,
+                "settle": s_px,
+                "volume": vol,
+                "oi": oi,
+            }
+            if session_raw == "position":
+                contract_rows.append(row_obj)
+            else:
+                night_rows.append(row_obj)
+        if idx < len(contracts) - 1 and sleep_sec > 0:
+            time.sleep(sleep_sec)
+
+    daily_rows = _aggregate_contracts_to_daily(contract_rows, night_rows=night_rows)
+    return contract_rows, daily_rows
+
+
+def fetch_finmind_txo_oi_walls(
+    target_date_iso: str,
+    session: requests.Session | None = None,
+) -> list[dict[str, object]]:
+    """Backfill TXO strike-by-strike OI walls for a specific date from FinMind public API."""
+    dt = date.fromisoformat(target_date_iso)
+    rows = _finmind_query("TaiwanOptionDaily", "TXO", dt, dt, session=session)
+    rows_by_date: dict[str, list[tuple[str, str, int, int]]] = {}
+    for item in rows:
+        if str(item.get("trading_session", "")).strip() != "position":
+            continue
+        cm = str(item.get("contract_date", "")).strip()
+        cp_raw = str(item.get("call_put", "")).strip().lower()
+        opt_type = "CALL" if cp_raw in ("call", "買權") else ("PUT" if cp_raw in ("put", "賣權") else "")
+        if not opt_type or not cm:
+            continue
+        strike_f = _parse_float(item.get("strike_price"))
+        oi = _parse_int(item.get("open_interest"))
+        if strike_f is None or oi <= 0:
+            continue
+        rows_by_date.setdefault(target_date_iso, []).append((cm, opt_type, int(round(strike_f)), oi))
+
+    return _aggregate_txo_oi_walls(rows_by_date)
+
+
+# ---------------------------------------------------------------------------
+# 4. TAIFEX 期貨每日行情 (OpenAPI + dlFutDataDown) & Live TX Quote (MIS + Fallbacks)
 # ---------------------------------------------------------------------------
 
 def _aggregate_contracts_to_daily(
@@ -646,7 +1132,7 @@ def fetch_taifex_daily_futures(
     session: requests.Session | None = None,
     sleep_sec: float = 1.0,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Fetch historical TAIFEX daily futures market report (both 一般 & 盤後) via dlFutDataDown."""
+    """Fetch historical TAIFEX daily futures market report (both 一般 & 盤後) via legacy dlFutDataDown."""
     sess = session or build_session()
     contract_rows: list[dict[str, object]] = []
     night_rows: list[dict[str, object]] = []
@@ -664,7 +1150,7 @@ def fetch_taifex_daily_futures(
                 "queryEndDate": c_end.strftime("%Y/%m/%d"),
             }
             resp = sess.post(TAIFEX_DAILY_FUT_URL, data=payload, timeout=30)
-            resp.raise_for_status()
+            _raise_for_taifex_response(resp)
             text = _decode_taifex_bytes(resp.content)
             if not _is_html_or_empty(text):
                 reader = csv.DictReader(io.StringIO(text))
@@ -709,10 +1195,106 @@ def fetch_taifex_daily_futures(
     return contract_rows, daily_rows
 
 
+def _fetch_live_tx_from_yahoo_tw(sess: requests.Session) -> dict[str, object] | None:
+    """Fallback live TX front-month quote from Yahoo Taiwan Futures (`WTX&`)."""
+    try:
+        resp = sess.get(YAHOO_TW_TX_QUOTE_URL, timeout=10)
+        resp.raise_for_status()
+        items = resp.json()
+        if not isinstance(items, list) or not items:
+            return None
+        item = items[0]
+
+        def _raw_val(field: object) -> object:
+            return field.get("raw") if isinstance(field, dict) else field
+
+        last_px = _parse_float(_raw_val(item.get("price")))
+        if last_px is None:
+            return None
+
+        raw_ts = str(item.get("regularMarketTime") or "").strip()
+        is_night_quote = False
+        fmt_time = ""
+        if raw_ts:
+            try:
+                dt_tw = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(TZ_TAIPEI)
+                fmt_time = dt_tw.strftime("%m/%d %H:%M:%S")
+                is_night_quote = dt_tw.hour >= 15 or dt_tw.hour < 6
+            except ValueError:
+                fmt_time = raw_ts
+
+        quote = {
+            "symbol_id": str(item.get("symbol") or "WTX&"),
+            "name": str(item.get("symbolName") or "台指期近一"),
+            "last": last_px,
+            "open": _parse_float(_raw_val(item.get("regularMarketOpen"))),
+            "high": _parse_float(_raw_val(item.get("regularMarketDayHigh"))),
+            "low": _parse_float(_raw_val(item.get("regularMarketDayLow"))),
+            "ref": _parse_float(_raw_val(item.get("regularMarketPreviousClose"))),
+            "diff": _parse_float(_raw_val(item.get("change"))) or 0.0,
+            "diff_pct": _parse_float(item.get("changePercent")) or 0.0,
+            "volume": _parse_int(item.get("volume")),
+            "time": fmt_time,
+        }
+        return {
+            "quote": quote,
+            "is_night": is_night_quote,
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fetch_live_tx_from_tradingview(sess: requests.Session) -> dict[str, object] | None:
+    """Tertiary fallback live TX front-month quote from TradingView Futures Scanner (`TAIFEX:TXF1!`)."""
+    try:
+        resp = sess.post(
+            TRADINGVIEW_FUTURES_SCAN_URL,
+            json={
+                "symbols": {"tickers": ["TAIFEX:TXF1!"], "query": {"types": []}},
+                "columns": ["name", "description", "close", "open", "high", "low", "change", "change_abs", "volume"],
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data") or []
+        if not rows:
+            return None
+        d = rows[0].get("d") or []
+        if len(d) < 9:
+            return None
+        last_px = _parse_float(d[2])
+        if last_px is None:
+            return None
+        diff_val = _parse_float(d[7]) or 0.0
+        now_tw = datetime.now(tz=TZ_TAIPEI)
+        quote = {
+            "symbol_id": "TAIFEX:TXF1!",
+            "name": "台指期近月 (TXF1!)",
+            "last": last_px,
+            "open": _parse_float(d[3]),
+            "high": _parse_float(d[4]),
+            "low": _parse_float(d[5]),
+            "ref": round(last_px - diff_val, 2),
+            "diff": diff_val,
+            "diff_pct": round(_parse_float(d[6]) or 0.0, 2),
+            "volume": _parse_int(d[8]),
+            "time": now_tw.strftime("%H:%M:%S"),
+        }
+        return {
+            "quote": quote,
+            "is_night": now_tw.hour >= 15 or now_tw.hour < 8,
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[str, object]:
     """
-    Fetch real-time TX front-month quotes for BOTH Day session (一般 MarketType=0)
-    and Night session (盤後 MarketType=1) from TAIFEX official MIS API.
+    Fetch real-time TX front-month quotes for Day & Night sessions.
+    Priority:
+      1) Official TAIFEX MIS API (MarketType=0 day + MarketType=1 night)
+      2) Yahoo Taiwan Futures (`WTX&`) fallback when MIS is behind Cloudflare challenge
+      3) TradingView Futures Scanner (`TAIFEX:TXF1!`) tertiary fallback
     """
     sess = session or build_session()
     mis_headers = {
@@ -720,8 +1302,13 @@ def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[
         "Content-Type": "application/json;charset=UTF-8",
         "Referer": "https://mis.taifex.com.tw/futures/",
     }
+    now_tw = datetime.now(tz=TZ_TAIPEI)
+    mis_blocked = False
 
     def _query_session(market_type: str) -> dict[str, object] | None:
+        nonlocal mis_blocked
+        if mis_blocked:
+            return None
         try:
             resp = sess.post(
                 TAIFEX_MIS_QUOTE_URL,
@@ -739,9 +1326,11 @@ def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[
                 },
                 timeout=10,
             )
+            if _is_cloudflare_challenge(resp):
+                mis_blocked = True
+                return None
             resp.raise_for_status()
             qlist = resp.json().get("RtData", {}).get("QuoteList", [])
-            # Pick first real futures contract (skip TXF-S / TXF-P spot row and spread rows)
             for item in qlist:
                 sid = str(item.get("SymbolID", "")).strip()
                 cname = str(item.get("DispCName", "")).strip()
@@ -772,11 +1361,11 @@ def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[
     day_q = _query_session("0")
     night_q = _query_session("1")
 
-    # Determine which session is most recent based on Taipei clock (night: 15:00~05:00, day: 08:45~14:59)
-    now_tw_hour = (datetime.utcnow().hour + 8) % 24
-    is_night_hours = now_tw_hour >= 15 or now_tw_hour < 8
+    is_night_hours = now_tw.hour >= 15 or now_tw.hour < 8
     active = None
     active_label = ""
+    source = "TAIFEX MIS"
+
     if is_night_hours and night_q:
         active = night_q
         active_label = "🌙 盤後夜盤即時"
@@ -787,18 +1376,46 @@ def fetch_taifex_live_tx_quote(session: requests.Session | None = None) -> dict[
         active = night_q
         active_label = "🌙 盤後夜盤最新"
 
+    # Automatic fallback when TAIFEX MIS is behind Cloudflare challenge or unreachable
+    if active is None:
+        ytw = _fetch_live_tx_from_yahoo_tw(sess)
+        if ytw and ytw.get("quote"):
+            active = ytw["quote"]  # type: ignore[assignment]
+            is_night = bool(ytw["is_night"])
+            if is_night:
+                night_q = active
+                active_label = "🌙 盤後夜盤報價"
+            else:
+                day_q = active
+                active_label = "☀️ 一般日盤報價"
+            source = "Yahoo TW Futures"
+
+    if active is None:
+        tv = _fetch_live_tx_from_tradingview(sess)
+        if tv and tv.get("quote"):
+            active = tv["quote"]  # type: ignore[assignment]
+            is_night = bool(tv["is_night"])
+            if is_night:
+                night_q = active
+                active_label = "🌙 盤後夜盤報價"
+            else:
+                day_q = active
+                active_label = "☀️ 一般日盤報價"
+            source = "TradingView"
+
     return {
         "ok": active is not None,
+        "source": source if active is not None else "",
         "active_label": active_label,
         "active": active,
         "day": day_q,
         "night": night_q,
-        "fetched_at": datetime.now().strftime("%H:%M:%S"),
+        "fetched_at": now_tw.strftime("%H:%M:%S"),
     }
 
 
 # ---------------------------------------------------------------------------
-# 3. TWSE 現貨指數、成交值、三大法人買賣超、融資餘額
+# 5. TWSE 現貨指數、成交值、三大法人買賣超、融資餘額
 # ---------------------------------------------------------------------------
 
 def fetch_twse_spot_month(
@@ -1019,7 +1636,7 @@ def fetch_twse_margin_day(
 
 
 # ---------------------------------------------------------------------------
-# 4. Orchestrated Incremental Sync Engine
+# 6. Orchestrated Incremental Sync Engine (OpenAPI-First + Smart Gap Backfill)
 # ---------------------------------------------------------------------------
 
 def sync_market_data(
@@ -1032,17 +1649,23 @@ def sync_market_data(
 ) -> dict[str, object]:
     """
     Incrementally sync TAIFEX + TWSE official data into SQLite.
-    - Automatically skips weekends and market holidays by deriving trading days from official feeds.
-    - Only downloads missing dates for daily per-date TWSE endpoints (BFI82U & MI_MARGN).
+    Architecture:
+      1) Sync TWSE monthly spot index first -> authoritative Taiwan trading calendar (auto-skips holidays).
+      2) Sync all 5 Official TAIFEX OpenAPI v1 endpoints for latest trading day (fast JSON, zero Cloudflare block).
+      3) Detect any true multi-day historical gaps vs TWSE trading calendar -> backfill via FinMind public API
+         (and optional legacy TAIFEX CSV when not Cloudflare-challenged).
+      4) Incrementally sync missing TWSE BFI82U (institutional spot) and MI_MARGN (margin balance) dates.
     """
     init_db(db_path)
     end_date = end_dt or date.today()
-    # Look back enough calendar days (~1.65x trading days + buffer for holidays) to guarantee >= target_trading_days
     if start_dt is None:
         lookback_cal_days = max(110, int(target_trading_days * 1.75) + 15)
         start_date = end_date - timedelta(days=lookback_cal_days)
     else:
         start_date = start_dt
+
+    start_iso = start_date.isoformat()
+    end_iso = end_date.isoformat()
 
     def _log(msg: str) -> None:
         logger.info(msg)
@@ -1051,121 +1674,28 @@ def sync_market_data(
 
     sess = build_session()
     stats: dict[str, object] = {
-        "start_date": start_date.isoformat(),
-        "end_date": end_date.isoformat(),
+        "start_date": start_iso,
+        "end_date": end_iso,
         "inst_fut_rows": 0,
+        "inst_opt_rows": 0,
+        "large_traders_rows": 0,
         "fut_daily_rows": 0,
+        "opt_oi_walls_rows": 0,
         "spot_rows": 0,
         "inst_spot_rows": 0,
         "margin_rows": 0,
+        "taifex_source": "TAIFEX OpenAPI v1",
         "errors": [],
     }
 
-    # --- Step A: Determine incremental start date for TAIFEX batch tables ---
-    existing_inst_dates = get_existing_dates("taifex_inst_fut", db_path=db_path)
-    existing_fut_dates = get_existing_dates("taifex_fut_daily", db_path=db_path)
-
-    need_full_inst = (
-        len([d for d in existing_inst_dates if start_date.isoformat() <= d <= end_date.isoformat()])
-        < target_trading_days
-    )
-    if need_full_inst or not existing_inst_dates:
-        inst_fetch_start = start_date
-    else:
-        max_inst = date.fromisoformat(max(existing_inst_dates))
-        inst_fetch_start = max(start_date, max_inst - timedelta(days=force_refresh_recent_days))
-
-    if inst_fetch_start <= end_date:
-        _log(f"[TAIFEX] 下載三大法人期貨分商品日報 ({inst_fetch_start} ~ {end_date})...")
-        inst_rows = fetch_taifex_inst_fut(inst_fetch_start, end_date, session=sess, sleep_sec=1.0)
-        stats["inst_fut_rows"] = upsert_taifex_inst_fut(inst_rows, db_path=db_path)
-        _log(f"[TAIFEX] 三大法人期貨寫入 {stats['inst_fut_rows']} 筆")
-
-    # --- Step A2: TAIFEX 三大法人選擇權買賣權日報 (TXO CALL & PUT) ---
-    existing_opt_dates = get_existing_dates("taifex_inst_opt", db_path=db_path)
-    need_full_opt = (
-        len([d for d in existing_opt_dates if start_date.isoformat() <= d <= end_date.isoformat()])
-        < target_trading_days
-    )
-    if need_full_opt or not existing_opt_dates:
-        opt_fetch_start = start_date
-    else:
-        max_opt = date.fromisoformat(max(existing_opt_dates))
-        opt_fetch_start = max(start_date, max_opt - timedelta(days=force_refresh_recent_days))
-
-    if opt_fetch_start <= end_date:
-        _log(f"[TAIFEX] 下載三大法人選擇權買賣權日報 CALL/PUT ({opt_fetch_start} ~ {end_date})...")
-        opt_rows = fetch_taifex_inst_opt(opt_fetch_start, end_date, session=sess, sleep_sec=1.0)
-        stats["inst_opt_rows"] = upsert_taifex_inst_opt(opt_rows, db_path=db_path)
-        _log(f"[TAIFEX] 三大法人選擇權寫入 {stats['inst_opt_rows']} 筆")
-
-    # --- Step A3: TAIFEX 台指期十大交易人未平倉日報 ---
-    existing_lt_dates = get_existing_dates("taifex_large_traders", db_path=db_path)
-    need_full_lt = (
-        len([d for d in existing_lt_dates if start_date.isoformat() <= d <= end_date.isoformat()])
-        < target_trading_days
-    )
-    if need_full_lt or not existing_lt_dates:
-        lt_fetch_start = start_date
-    else:
-        max_lt = date.fromisoformat(max(existing_lt_dates))
-        lt_fetch_start = max(start_date, max_lt - timedelta(days=force_refresh_recent_days))
-
-    if lt_fetch_start <= end_date:
-        _log(f"[TAIFEX] 下載台指期十大交易人未平倉日報 ({lt_fetch_start} ~ {end_date})...")
-        lt_rows = fetch_taifex_large_traders(lt_fetch_start, end_date, session=sess, sleep_sec=1.0)
-        stats["large_traders_rows"] = upsert_taifex_large_traders(lt_rows, db_path=db_path)
-        _log(f"[TAIFEX] 十大交易人寫入 {stats['large_traders_rows']} 筆")
-
-    # --- Step B: TAIFEX OpenAPI latest + dlFutDataDown historical/missing ---
-    try:
-        _log("[TAIFEX] 查詢 OpenAPI 最新期貨每日行情...")
-        oa_contracts, oa_daily = fetch_taifex_openapi_latest(session=sess)
-        if oa_contracts:
-            upsert_taifex_fut_contracts(oa_contracts, db_path=db_path)
-        if oa_daily:
-            upsert_taifex_fut_daily(oa_daily, db_path=db_path)
-    except Exception as exc:  # noqa: BLE001
-        stats["errors"].append(f"OpenAPI warning: {exc}")
-
-    existing_fut_dates = get_existing_dates("taifex_fut_daily", db_path=db_path)
-    existing_full_dates = get_existing_dates("taifex_fut_daily", where_clause="all_open IS NOT NULL", db_path=db_path)
-    need_full_fut = (
-        len([d for d in existing_fut_dates if start_date.isoformat() <= d <= end_date.isoformat()])
-        < target_trading_days
-        or len([d for d in existing_full_dates if start_date.isoformat() <= d <= end_date.isoformat()])
-        < target_trading_days
-    )
-    if need_full_fut or not existing_fut_dates:
-        fut_fetch_start = start_date
-    else:
-        max_fut = date.fromisoformat(max(existing_fut_dates))
-        fut_fetch_start = max(start_date, max_fut - timedelta(days=force_refresh_recent_days))
-
-    # Also ensure any dates present in taifex_inst_fut but missing in taifex_fut_daily are covered
-    refreshed_inst_dates = get_existing_dates("taifex_inst_fut", db_path=db_path)
-    missing_fut_dates = sorted(
-        d for d in refreshed_inst_dates if start_date.isoformat() <= d <= end_date.isoformat() and d not in existing_fut_dates
-    )
-    if missing_fut_dates:
-        earliest_missing = date.fromisoformat(missing_fut_dates[0])
-        fut_fetch_start = min(fut_fetch_start, earliest_missing)
-
-    if fut_fetch_start <= end_date:
-        _log(f"[TAIFEX] 下載期貨每日行情 TX/MTX/TMF ({fut_fetch_start} ~ {end_date})...")
-        c_rows, d_rows = fetch_taifex_daily_futures(fut_fetch_start, end_date, session=sess, sleep_sec=1.0)
-        upsert_taifex_fut_contracts(c_rows, db_path=db_path)
-        stats["fut_daily_rows"] = upsert_taifex_fut_daily(d_rows, db_path=db_path)
-        _log(f"[TAIFEX] 期貨日行情寫入 {stats['fut_daily_rows']} 筆")
-
-    # --- Step C: TWSE monthly spot index + trade value ---
+    # --- Step 1: Sync TWSE monthly spot index first (gives authoritative Taiwan trading days) ---
     existing_spot_dates = get_existing_dates("twse_spot_daily", db_path=db_path)
+    existing_inst_dates_pre = get_existing_dates("taifex_inst_fut", db_path=db_path)
     months = _month_starts(start_date, end_date)
     months_to_fetch: list[date] = []
     for m_start in months:
         ym = m_start.strftime("%Y-%m")
-        # Always refresh current/end month, and fetch any month missing spot data vs inst_fut
-        month_inst_days = {d for d in refreshed_inst_dates if d.startswith(ym)}
+        month_inst_days = {d for d in existing_inst_dates_pre if d.startswith(ym)}
         month_spot_days = {d for d in existing_spot_dates if d.startswith(ym)}
         if ym == end_date.strftime("%Y-%m") or not month_spot_days or (month_inst_days - month_spot_days):
             months_to_fetch.append(m_start)
@@ -1182,27 +1712,223 @@ def sync_market_data(
             time.sleep(0.8)
     stats["spot_rows"] = total_spot_written
 
-    # --- Step D: Derive verified trading days (auto-skipping weekends & holidays) ---
+    # --- Step 2: Primary Official TAIFEX OpenAPI v1 sync (all 5 official tables) ---
+    openapi_ok_count = 0
+    openapi_dates: set[str] = set()
+
+    # 2A. OpenAPI 三大法人期貨分商品日報
+    try:
+        _log("[TAIFEX OpenAPI] 同步最新三大法人期貨分商品日報...")
+        oa_inst_fut = _filter_by_end_date(fetch_taifex_openapi_inst_fut(session=sess), end_iso)
+        if oa_inst_fut:
+            written = upsert_taifex_inst_fut(oa_inst_fut, db_path=db_path)
+            stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
+            openapi_dates.update(str(r["trade_date"]) for r in oa_inst_fut)
+            openapi_ok_count += 1
+            _log(f"[TAIFEX OpenAPI] 三大法人期貨寫入 {written} 筆（{max(str(r['trade_date']) for r in oa_inst_fut)}）")
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"TAIFEX OpenAPI inst_fut: {exc}")
+
+    # 2B. OpenAPI 三大法人選擇權買賣權日報 (TXO CALL/PUT)
+    try:
+        _log("[TAIFEX OpenAPI] 同步最新三大法人選擇權買賣權日報 (CALL/PUT)...")
+        oa_inst_opt = _filter_by_end_date(fetch_taifex_openapi_inst_opt(session=sess), end_iso)
+        if oa_inst_opt:
+            written = upsert_taifex_inst_opt(oa_inst_opt, db_path=db_path)
+            stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
+            openapi_dates.update(str(r["trade_date"]) for r in oa_inst_opt)
+            openapi_ok_count += 1
+            _log(f"[TAIFEX OpenAPI] 三大法人選擇權寫入 {written} 筆（{max(str(r['trade_date']) for r in oa_inst_opt)}）")
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"TAIFEX OpenAPI inst_opt: {exc}")
+
+    # 2C. OpenAPI 台指期十大交易人未平倉日報
+    try:
+        _log("[TAIFEX OpenAPI] 同步最新台指期十大交易人未平倉日報...")
+        oa_lt = _filter_by_end_date(fetch_taifex_openapi_large_traders(session=sess), end_iso)
+        if oa_lt:
+            written = upsert_taifex_large_traders(oa_lt, db_path=db_path)
+            stats["large_traders_rows"] = int(stats["large_traders_rows"]) + written
+            openapi_dates.update(str(r["trade_date"]) for r in oa_lt)
+            openapi_ok_count += 1
+            _log(f"[TAIFEX OpenAPI] 十大交易人寫入 {written} 筆（{max(str(r['trade_date']) for r in oa_lt)}）")
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"TAIFEX OpenAPI large_traders: {exc}")
+
+    # 2D. OpenAPI 期貨每日行情 (TX/MTX/TMF 一般 + 盤後)
+    try:
+        _log("[TAIFEX OpenAPI] 同步最新期貨每日行情 (TX/MTX/TMF 日盤＋夜盤)...")
+        oa_contracts, oa_daily = fetch_taifex_openapi_latest(session=sess)
+        oa_contracts = _filter_by_end_date(oa_contracts, end_iso)
+        oa_daily = _filter_by_end_date(oa_daily, end_iso)
+        if oa_contracts:
+            upsert_taifex_fut_contracts(oa_contracts, db_path=db_path)
+        if oa_daily:
+            written = upsert_taifex_fut_daily(oa_daily, db_path=db_path)
+            stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
+            openapi_dates.update(str(r["trade_date"]) for r in oa_daily)
+            openapi_ok_count += 1
+            _log(f"[TAIFEX OpenAPI] 期貨日行情寫入 {written} 筆（{max(str(r['trade_date']) for r in oa_daily)}）")
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"TAIFEX OpenAPI fut_daily: {exc}")
+
+    # 2E. OpenAPI 選擇權 TXO 各履約價未平倉牆
+    try:
+        _log("[TAIFEX OpenAPI] 同步最新選擇權 TXO 各履約價未平倉牆...")
+        oa_walls = _filter_by_end_date(fetch_taifex_openapi_txo_oi_walls(session=sess), end_iso)
+        if oa_walls:
+            written = upsert_taifex_opt_oi_walls(oa_walls, db_path=db_path)
+            stats["opt_oi_walls_rows"] = int(stats["opt_oi_walls_rows"]) + written
+            openapi_dates.update(str(r["trade_date"]) for r in oa_walls)
+            openapi_ok_count += 1
+            _log(f"[TAIFEX OpenAPI] 選擇權未平倉牆寫入 {written} 個關鍵履約價（{max(str(r['trade_date']) for r in oa_walls)}）")
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"TAIFEX OpenAPI opt_oi_walls: {exc}")
+
+    # --- Step 3: Smart Historical Gap Backfill (ONLY when true trading-day gaps exist) ---
+    openapi_latest = max(openapi_dates) if openapi_dates else ""
+    twse_all_days = sorted(
+        d for d in get_existing_dates("twse_spot_daily", db_path=db_path) if start_iso <= d <= end_iso
+    )
+    # Only expect historical dates up to the latest published TAIFEX trading day (or end_iso if OpenAPI failed)
+    expected_upper = min(end_iso, openapi_latest) if openapi_latest else end_iso
+    expected_days = [d for d in twse_all_days if d <= expected_upper]
+    if len(expected_days) > target_trading_days:
+        expected_window = expected_days[-target_trading_days:]
+    else:
+        expected_window = expected_days
+
+    legacy_blocked = False
+
+    def _compute_gap_range(existing_set: set[str], ref_days: list[str]) -> tuple[date, date] | None:
+        in_range_existing = [d for d in existing_set if start_iso <= d <= end_iso]
+        missing = sorted(d for d in ref_days if d not in existing_set)
+        if missing:
+            return date.fromisoformat(missing[0]), date.fromisoformat(missing[-1])
+        if len(in_range_existing) < target_trading_days and not ref_days:
+            return start_date, end_date
+        return None
+
+    # 3A. Backfill missing taifex_inst_fut dates
+    inst_gap = _compute_gap_range(get_existing_dates("taifex_inst_fut", db_path=db_path), expected_window)
+    if inst_gap:
+        g_start, g_end = inst_gap
+        _log(f"[歷史補齊] 偵測三大法人期貨缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
+        try:
+            fm_rows = fetch_finmind_inst_fut(g_start, g_end, session=sess)
+            if fm_rows:
+                written = upsert_taifex_inst_fut(fm_rows, db_path=db_path)
+                stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
+                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                _log(f"[FinMind] 三大法人期貨補齊 {written} 筆")
+        except Exception as exc:  # noqa: BLE001
+            stats["errors"].append(f"FinMind inst_fut backfill ({g_start}~{g_end}): {exc}")
+            if not legacy_blocked:
+                try:
+                    leg_rows = fetch_taifex_inst_fut(g_start, g_end, session=sess, sleep_sec=1.0)
+                    if leg_rows:
+                        written = upsert_taifex_inst_fut(leg_rows, db_path=db_path)
+                        stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
+                except TaifexLegacyBlockedError as cf_exc:
+                    legacy_blocked = True
+                    stats["errors"].append(str(cf_exc))
+                except Exception as leg_exc:  # noqa: BLE001
+                    stats["errors"].append(f"Legacy inst_fut backfill: {leg_exc}")
+
+    # 3B. Backfill missing taifex_inst_opt dates
+    opt_gap = _compute_gap_range(get_existing_dates("taifex_inst_opt", db_path=db_path), expected_window)
+    if opt_gap:
+        g_start, g_end = opt_gap
+        _log(f"[歷史補齊] 偵測三大法人選擇權缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
+        try:
+            fm_rows = fetch_finmind_inst_opt(g_start, g_end, session=sess)
+            if fm_rows:
+                written = upsert_taifex_inst_opt(fm_rows, db_path=db_path)
+                stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
+                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                _log(f"[FinMind] 三大法人選擇權補齊 {written} 筆")
+        except Exception as exc:  # noqa: BLE001
+            stats["errors"].append(f"FinMind inst_opt backfill ({g_start}~{g_end}): {exc}")
+            if not legacy_blocked:
+                try:
+                    leg_rows = fetch_taifex_inst_opt(g_start, g_end, session=sess, sleep_sec=1.0)
+                    if leg_rows:
+                        written = upsert_taifex_inst_opt(leg_rows, db_path=db_path)
+                        stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
+                except TaifexLegacyBlockedError as cf_exc:
+                    legacy_blocked = True
+                    stats["errors"].append(str(cf_exc))
+                except Exception as leg_exc:  # noqa: BLE001
+                    stats["errors"].append(f"Legacy inst_opt backfill: {leg_exc}")
+
+    # 3C. Backfill missing taifex_fut_daily (including TX Full night+day columns)
+    existing_full_dates = get_existing_dates("taifex_fut_daily", where_clause="all_open IS NOT NULL", db_path=db_path)
+    fut_gap = _compute_gap_range(existing_full_dates, expected_window)
+    if fut_gap:
+        g_start, g_end = fut_gap
+        _log(f"[歷史補齊] 偵測期貨日行情缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
+        try:
+            c_rows, d_rows = fetch_finmind_daily_futures(g_start, g_end, session=sess)
+            if c_rows:
+                upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+            if d_rows:
+                written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
+                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                _log(f"[FinMind] 期貨日行情補齊 {written} 筆")
+        except Exception as exc:  # noqa: BLE001
+            stats["errors"].append(f"FinMind fut_daily backfill ({g_start}~{g_end}): {exc}")
+            if not legacy_blocked:
+                try:
+                    c_rows, d_rows = fetch_taifex_daily_futures(g_start, g_end, session=sess, sleep_sec=1.0)
+                    if c_rows:
+                        upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+                    if d_rows:
+                        written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                        stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
+                except TaifexLegacyBlockedError as cf_exc:
+                    legacy_blocked = True
+                    stats["errors"].append(str(cf_exc))
+                except Exception as leg_exc:  # noqa: BLE001
+                    stats["errors"].append(f"Legacy fut_daily backfill: {leg_exc}")
+
+    # 3D. Backfill missing taifex_large_traders (legacy CSV only; graceful skip if Cloudflare-blocked)
+    lt_gap = _compute_gap_range(get_existing_dates("taifex_large_traders", db_path=db_path), expected_window)
+    if lt_gap and not legacy_blocked:
+        g_start, g_end = lt_gap
+        _log(f"[歷史補齊] 偵測十大交易人缺口 ({g_start} ~ {g_end})，嘗試補齊...")
+        try:
+            lt_rows = fetch_taifex_large_traders(g_start, g_end, session=sess, sleep_sec=1.0)
+            if lt_rows:
+                written = upsert_taifex_large_traders(lt_rows, db_path=db_path)
+                stats["large_traders_rows"] = int(stats["large_traders_rows"]) + written
+                _log(f"[TAIFEX] 十大交易人補齊 {written} 筆")
+        except TaifexLegacyBlockedError as cf_exc:
+            legacy_blocked = True
+            stats["errors"].append(f"十大交易人歷史缺口 ({g_start}~{g_end}) 暫無法補齊：{cf_exc}")
+        except Exception as leg_exc:  # noqa: BLE001
+            stats["errors"].append(f"Legacy large_traders backfill ({g_start}~{g_end}): {leg_exc}")
+
+    # --- Step 4: Derive verified trading days & ensure latest TXO OI walls ---
     trading_days = sorted(
-        d
-        for d in get_existing_dates("taifex_inst_fut", db_path=db_path)
-        if start_date.isoformat() <= d <= end_date.isoformat()
+        d for d in get_existing_dates("taifex_inst_fut", db_path=db_path) if start_iso <= d <= end_iso
     )
 
-    # --- Step D2: TAIFEX TXO Strike OI Walls for latest trading day (Support/Resistance Walls) ---
     if trading_days:
         latest_td = trading_days[-1]
         existing_wall_dates = get_existing_dates("taifex_opt_oi_walls", db_path=db_path)
         if latest_td not in existing_wall_dates:
+            _log(f"[歷史補齊] 補齊最新交易日選擇權未平倉牆 ({latest_td})...")
             try:
-                _log(f"[TAIFEX] 下載選擇權 TXO 各履約價未平倉牆 ({latest_td})...")
-                wall_rows = fetch_taifex_txo_oi_walls(latest_td, session=sess)
-                stats["opt_oi_walls_rows"] = upsert_taifex_opt_oi_walls(wall_rows, db_path=db_path)
-                _log(f"[TAIFEX] 選擇權未平倉牆寫入 {stats['opt_oi_walls_rows']} 個關鍵履約價")
+                wall_rows = fetch_finmind_txo_oi_walls(latest_td, session=sess)
+                if wall_rows:
+                    written = upsert_taifex_opt_oi_walls(wall_rows, db_path=db_path)
+                    stats["opt_oi_walls_rows"] = int(stats["opt_oi_walls_rows"]) + written
+                    _log(f"[FinMind] 選擇權未平倉牆寫入 {written} 個關鍵履約價")
             except Exception as exc:  # noqa: BLE001
-                stats["errors"].append(f"TXO OI walls {latest_td}: {exc}")
+                stats["errors"].append(f"FinMind TXO OI walls {latest_td}: {exc}")
 
-    # --- Step E: TWSE BFI82U (institutional spot) for missing trading days only ---
+    # --- Step 5: TWSE BFI82U (institutional spot) for missing trading days only ---
     existing_bfi_dates = get_existing_dates("twse_inst_spot", db_path=db_path)
     missing_bfi = [d for d in trading_days if d not in existing_bfi_dates]
     if missing_bfi:
@@ -1220,7 +1946,7 @@ def sync_market_data(
             time.sleep(0.55)
         stats["inst_spot_rows"] = bfi_written
 
-    # --- Step F: TWSE MI_MARGN (margin balance) for missing trading days only ---
+    # --- Step 6: TWSE MI_MARGN (margin balance) for missing trading days only ---
     existing_margin_dates = get_existing_dates("twse_margin_daily", db_path=db_path)
     missing_margin = [d for d in trading_days if d not in existing_margin_dates]
     if missing_margin:
@@ -1238,9 +1964,17 @@ def sync_market_data(
             time.sleep(0.55)
         stats["margin_rows"] = margin_written
 
+    # Fail loudly ONLY if ALL primary TAIFEX sources failed completely
+    if openapi_ok_count == 0 and int(stats["inst_fut_rows"]) == 0 and int(stats["fut_daily_rows"]) == 0:
+        err_summary = "; ".join(str(e) for e in stats["errors"]) or "未知錯誤"
+        raise RuntimeError(f"TAIFEX OpenAPI 與備援來源皆無法取得任何資料：{err_summary}")
+
     latest_synced = max(trading_days) if trading_days else ""
     set_sync_meta("last_sync", latest_synced, db_path=db_path)
     stats["trading_days_count"] = len(trading_days)
     stats["latest_trade_date"] = latest_synced
-    _log(f"[完成] 資料庫同步完成，涵蓋 {len(trading_days)} 個交易日（最新：{latest_synced}）。")
+    _log(
+        f"[完成] 資料庫同步完成（來源：{stats['taifex_source']}），"
+        f"涵蓋 {len(trading_days)} 個交易日（最新：{latest_synced}）。"
+    )
     return stats

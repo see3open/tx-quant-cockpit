@@ -108,6 +108,14 @@ def main() -> int:
     dataset = load_cockpit_dataset(args.db)
     master = build_master_cockpit_frame(dataset)
     live_tx = fetch_taifex_live_tx_quote()
+    if live_tx.get("ok") and live_tx.get("active"):
+        act = live_tx["active"]
+        print(
+            f"[即時報價] {live_tx.get('active_label')} {act.get('name')} = {act.get('last'):,.0f} "
+            f"({act.get('diff'):+,.0f} / {act.get('diff_pct'):+.2f}%)｜來源：{live_tx.get('source', '-')}"
+        )
+    else:
+        print("[即時報價] 暫無即時台指期報價（沿用最新收盤價）。")
     macro = fetch_live_macro_bundle()
     stance = evaluate_market_stance(master, live_tx_quote=live_tx, macro_bundle=macro)
     sr_levels = estimate_key_support_resistance(
