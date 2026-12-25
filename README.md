@@ -23,8 +23,11 @@
 
 ## 24H 免費雲端部署（GitHub + Streamlit Community Cloud）
 
-1. 本專案已內建 `.github/workflows/daily_update.yml`：
-   - 每個交易日 **15:40（盤後）** 與 **20:40（融資公布後）** 自動抓取最新官方數據、預生成 AI 盤後戰報並寫回 `data/taifex.db`。
+- **雲端戰情室網址**：https://see3open-tx-quant-cockpit-app-3an1x4.streamlit.app/
+
+1. 本專案已內建兩條自動化 GitHub Actions 管線：
+   - `.github/workflows/daily_update.yml`：每個交易日 **15:45 / 20:45 / 21:45 / 23:15（台北時間）** 自動透過期交所官方 OpenAPI v1 ＋ 證交所 RWD 同步最新籌碼、預生成 AI 戰報並寫回 `data/taifex.db`。
+   - `.github/workflows/keep_alive.yml`：每 **4 小時**（台北時間 08:15 / 12:15 / 16:15 / 20:15 / 00:15 / 04:15）透過無頭瀏覽器自動保活並於休眠時自動喚醒，確保開盤與盤後隨時秒開。
 2. 在 GitHub Repo 的 **Settings → Secrets and variables → Actions** 加入 `GEMINI_API_KEY`（選配 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`）。
 3. 前往 [share.streamlit.io](https://share.streamlit.io/) 連接本 GitHub Repo，Main file path 填 `app.py`，並在 **App Settings → Secrets** 貼上：
    ```toml
