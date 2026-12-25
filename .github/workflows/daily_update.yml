@@ -2,12 +2,14 @@ name: Daily TAIFEX & TWSE Update
 
 on:
   schedule:
-    # Mon-Fri 15:45 Taipei Time (UTC 07:45) - After TAIFEX & TWSE close reports publish
+    # Mon-Fri 15:45 Taipei Time (UTC 07:45) - After TAIFEX OpenAPI & TWSE close reports publish
     - cron: '45 7 * * 1-5'
-    # Mon-Fri 21:15 Taipei Time (UTC 13:15) - After TWSE margin balance (MI_MARGN) publishes (~20:30-21:00)
-    - cron: '15 13 * * 1-5'
-    # Mon-Fri 22:15 Taipei Time (UTC 14:15) - Late-evening safety retry for margin balance & AI brief
-    - cron: '15 14 * * 1-5'
+    # Mon-Fri 20:45 Taipei Time (UTC 12:45) - US DST 08:30 ET macro releases (CPI/PCE/NFP/GDP) + early margin
+    - cron: '45 12 * * 1-5'
+    # Mon-Fri 21:45 Taipei Time (UTC 13:45) - US Standard Time 08:30 ET macro releases + TWSE margin (MI_MARGN)
+    - cron: '45 13 * * 1-5'
+    # Mon-Fri 23:15 Taipei Time (UTC 15:15) - After US 10:00 ET releases (ISM PMI / JOLTs / Michigan) & US market open
+    - cron: '15 15 * * 1-5'
   workflow_dispatch:
     inputs:
       days:
@@ -22,15 +24,20 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: daily-market-data-sync
+  cancel-in-progress: false
+
 jobs:
   update-market-data:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: 'pip'
@@ -58,6 +65,9 @@ jobs:
           fi
           python daily_update.py --days "$DAYS" --checkpoint $AI_FLAG $TG_FLAG
 
+      - name: Verify SQLite data integrity
+        run: python verify_data.py
+
       - name: Commit updated SQLite database
         env:
           TZ: Asia/Taipei
@@ -69,5 +79,6 @@ jobs:
             echo "No database changes to commit."
           else
             git commit -m "chore(data): auto-sync TAIFEX/TWSE $(date '+%Y-%m-%d %H:%M CST')"
-            git push
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
           fi
