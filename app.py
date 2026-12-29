@@ -127,9 +127,9 @@ header[data-testid="stHeader"] { background: rgba(11, 15, 25, 0.72) !important; 
     font-family: 'JetBrains Mono', monospace;
 }
 .guardrail-bar {
-    margin: 0.42rem 0 0.58rem 0; padding: 0.52rem 0.78rem; border-radius: 9px;
-    border: 1px solid rgba(148, 163, 184, 0.25); border-left-width: 3px;
-    font-size: 0.83rem; line-height: 1.5; color: #F1F5F9;
+    margin: 0.44rem 0 0.6rem 0; padding: 0.56rem 0.84rem; border-radius: 9px;
+    border: 1px solid rgba(148, 163, 184, 0.25); border-left-width: 4px;
+    font-size: 0.84rem; line-height: 1.52; color: #F1F5F9;
 }
 
 div[data-testid="stHorizontalBlock"] { align-items: stretch; }
@@ -749,22 +749,51 @@ with tab1:
     reg_ctx = stance.get("regime_context") or {}
     guardrail_html = ""
     if reg_ctx and reg_ctx.get("tactical_guardrail"):
-        tone = str(reg_ctx.get("guardrail_tone") or "neutral")
-        tone_styles = {
-            "bull": ("rgba(255,83,112,0.12)", "rgba(255,83,112,0.38)", "#FF5370", "#FF8095"),
-            "warn": ("rgba(245,158,11,0.13)", "rgba(245,158,11,0.40)", "#F59E0B", "#FBBF24"),
-            "danger": ("rgba(255,83,112,0.16)", "rgba(255,83,112,0.48)", "#FF5370", "#FDA4AF"),
-            "caution": ("rgba(56,189,248,0.12)", "rgba(56,189,248,0.38)", "#38BDF8", "#7DD3FC"),
-            "neutral": ("rgba(148,163,184,0.10)", "rgba(148,163,184,0.28)", "#94A3B8", "#CBD5E1"),
+        g_level = str(reg_ctx.get("guardrail_level") or "neutral")
+        level_styles = {
+            "positive": (
+                "linear-gradient(90deg, rgba(255,83,112,0.14) 0%, rgba(56,189,248,0.10) 100%)",
+                "rgba(56,189,248,0.42)",
+                "#FF5370",
+                "#FF8095",
+                "順勢共振",
+                "rgba(255,83,112,0.20)",
+            ),
+            "warning": (
+                "rgba(245,158,11,0.14)",
+                "rgba(245,158,11,0.48)",
+                "#F59E0B",
+                "#FBBF24",
+                "高檔警戒",
+                "rgba(245,158,11,0.22)",
+            ),
+            "danger": (
+                "linear-gradient(90deg, rgba(255,83,112,0.19) 0%, rgba(245,158,11,0.12) 100%)",
+                "rgba(255,83,112,0.58)",
+                "#FF5370",
+                "#FDA4AF",
+                "高風險警示",
+                "rgba(255,83,112,0.26)",
+            ),
+            "neutral": (
+                "rgba(148,163,184,0.10)",
+                "rgba(148,163,184,0.28)",
+                "#94A3B8",
+                "#CBD5E1",
+                "觀望紀律",
+                "rgba(148,163,184,0.18)",
+            ),
         }
-        g_bg, g_bd, g_accent, g_tag_c = tone_styles.get(tone, tone_styles["neutral"])
+        g_bg, g_bd, g_accent, g_tag_c, g_pill_txt, g_pill_bg = level_styles.get(g_level, level_styles["neutral"])
         reg_lbl = _e(str(reg_ctx.get("regime_label") or ""))
         reg_ma20_s = f"{float(reg_ctx.get('tx_ma20') or 0):,.0f}"
         reg_bias_s = f"{float(reg_ctx.get('bias_20d_pct') or 0):+.2f}%"
         reg_guard = _e(str(reg_ctx.get("tactical_guardrail") or ""))
         guardrail_html = (
             f'<div class="guardrail-bar" style="background:{g_bg};border-color:{g_bd};border-left-color:{g_accent};">'
-            f'<span style="font-weight:700;color:{g_tag_c};">🛡️ 實戰環境護欄｜{reg_lbl}</span> '
+            f'<span style="font-weight:700;color:{g_tag_c};">🛡️ 實戰環境護欄</span> '
+            f'<span class="nowrap" style="background:{g_pill_bg};color:{g_tag_c};padding:0.08rem 0.42rem;border-radius:6px;font-size:0.72rem;font-weight:700;">{g_pill_txt}</span> '
+            f'<span style="font-weight:600;color:#E2E8F0;">{reg_lbl}</span> '
             f'<span class="nowrap" style="font-family:\'JetBrains Mono\',monospace;font-size:0.77rem;color:#CBD5E1;">'
             f'(20MA {reg_ma20_s}｜乖離 {reg_bias_s})</span>：'
             f'<span style="color:#F8FAFC;">{reg_guard}</span></div>'

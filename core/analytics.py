@@ -856,6 +856,7 @@ def evaluate_market_stance(
                 "bias_20d_pct": 0.0,
                 "regime_label": "⏸️ 尚無資料",
                 "tactical_guardrail": "請先同步官方資料。",
+                "guardrail_level": "neutral",
                 "guardrail_tone": "neutral",
             },
         }
@@ -1001,18 +1002,23 @@ def evaluate_market_stance(
     is_bear_action = action in ("適合做空", "偏空操作")
     if above_ma20 and is_bull_action:
         tactical_guardrail = "順勢主升共振：歷史回測顯示多頭段偏多訊號 3D～5D 勝率與期望值最佳，拉回守支撐可積極偏多。"
+        guardrail_level = "positive"
         guardrail_tone = "bull"
     elif above_ma20 and is_bear_action:
         tactical_guardrail = "高檔過熱警戒：偏空訊號於月線之上僅適合 1D 短線避險或減碼多單，不宜重倉抱長空。"
+        guardrail_level = "warning"
         guardrail_tone = "warn"
     elif (not above_ma20) and is_bear_action:
         tactical_guardrail = "⚠️ 月線下方防追空警戒：歷史回測顯示跌破月線後急跌追空極易遭空頭暴力反彈軋臉，嚴禁殺低追空，僅待反彈逼近 R1／月線再伺機偏空！"
+        guardrail_level = "danger"
         guardrail_tone = "danger"
     elif (not above_ma20) and is_bull_action:
-        tactical_guardrail = "跌深籌碼轉強：留意反彈契機，進場務必以 S1 為防守並分批應對震盪。"
-        guardrail_tone = "caution"
+        tactical_guardrail = "⚠️ 月線下方逃命波風險高：250 日歷史回測顯示跌破 20MA 出現偏多訊號極易接刀（1D 期望為負），建議僅視為「空單獲利了結／觀望訊號」，切勿重倉抄底，等價格重新站穩 20MA 再進場偏多！"
+        guardrail_level = "danger"
+        guardrail_tone = "danger"
     else:
         tactical_guardrail = "多空拉鋸區間：等待有效站穩 R1 或帶量跌破 S1 再順勢跟進。"
+        guardrail_level = "neutral"
         guardrail_tone = "neutral"
 
     regime_context = {
@@ -1022,6 +1028,7 @@ def evaluate_market_stance(
         "bias_20d_pct": tx_bias_20_pct,
         "regime_label": regime_label,
         "tactical_guardrail": tactical_guardrail,
+        "guardrail_level": guardrail_level,
         "guardrail_tone": guardrail_tone,
     }
 
