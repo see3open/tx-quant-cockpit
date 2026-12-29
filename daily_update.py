@@ -24,7 +24,7 @@ if str(ROOT_DIR) not in sys.path:
 from core.ai_analyst import DEFAULT_GEMINI_MODEL, generate_daily_ai_brief, resolve_gemini_api_key
 from core.analytics import build_master_cockpit_frame, estimate_key_support_resistance, evaluate_market_stance
 from core.db import DEFAULT_DB_PATH, checkpoint_db, load_cockpit_dataset, save_ai_brief
-from core.fetcher import fetch_taifex_live_tx_quote, sync_market_data
+from core.fetcher import TZ_TAIPEI, fetch_taifex_live_tx_quote, sync_market_data
 from core.us_market import fetch_live_macro_bundle
 
 
@@ -90,8 +90,9 @@ def main() -> int:
     parser.add_argument("--chat-id", type=str, default=os.getenv("TELEGRAM_CHAT_ID", ""), help="Telegram Chat ID")
     args = parser.parse_args()
 
-    end_dt = date.fromisoformat(args.end_date) if args.end_date else date.today()
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] 開始執行增量更新（目標 >= {args.days} 交易日，截至 {end_dt}）...")
+    now_tw = datetime.now(tz=TZ_TAIPEI)
+    end_dt = date.fromisoformat(args.end_date) if args.end_date else now_tw.date()
+    print(f"[{now_tw.strftime('%H:%M:%S')}] 開始執行增量更新（目標 >= {args.days} 交易日，截至 {end_dt}）...")
 
     stats = sync_market_data(
         target_trading_days=args.days,

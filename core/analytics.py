@@ -109,14 +109,10 @@ def calc_foreign_cost_dual(
     if merged.empty:
         return pd.DataFrame()
 
-    # Pre-compute true 1-day and 3-day net OI changes on full history before cost-window slicing
+    # Pre-compute true 1-day, 3-day, and 5-day net OI changes on FULL history (never truncated!)
     merged["net_oi_change"] = (merged["net_oi"] - merged["net_oi"].shift(1).fillna(merged["net_oi"])).astype(int)
     merged["foreign_oi_3d_chg"] = merged["net_oi"] - merged["net_oi"].shift(3)
-
-    if cost_start_date:
-        sliced = merged[merged["trade_date"] >= cost_start_date].reset_index(drop=True)
-        if not sliced.empty:
-            merged = sliced
+    merged["foreign_oi_5d_chg"] = merged["net_oi"] - merged["net_oi"].shift(5)
 
     merged["date"] = merged["trade_date"]
     merged["close"] = merged["front_close"].astype(float)
@@ -137,11 +133,19 @@ def calc_foreign_cost_dual(
         tot_vol > 0, ((long_val + short_val) * 1000.0) / (tot_vol * multiplier), merged["close"]
     )
 
-    prev_oi_series = merged["net_oi"].shift(1).fillna(0)
-    delta_oi = merged["net_oi"] - prev_oi_series
+    # Non-truncating cost window: keep ALL trading days in `merged`, only anchor cumulative cost from `cost_start_date`
+    if cost_start_date:
+        cost_df = merged[merged["trade_date"] >= cost_start_date].copy().reset_index(drop=True)
+        if cost_df.empty:
+            cost_df = merged.copy().reset_index(drop=True)
+    else:
+        cost_df = merged.copy().reset_index(drop=True)
+
+    prev_oi_series = cost_df["net_oi"].shift(1).fillna(0)
+    delta_oi = cost_df["net_oi"] - prev_oi_series
 
     vwap_prices: list[float] = []
-    for idx, r in merged.iterrows():
+    for idx, r in cost_df.iterrows():
         d = delta_oi.iloc[idx]
         if idx == 0:
             px = r["long_vwap"] if r["net_oi"] > 0 else (r["short_vwap"] if r["net_oi"] < 0 else r["combined_vwap"])
@@ -152,10 +156,10 @@ def calc_foreign_cost_dual(
         else:
             px = r["combined_vwap"]
         vwap_prices.append(round(float(px), 2))
-    merged["vwap_price"] = vwap_prices
+    cost_df["vwap_price"] = vwap_prices
 
     res_a = calc_foreign_cost(
-        merged[["date", "net_oi", "close"]],
+        cost_df[["date", "net_oi", "close"]],
         price_col="close",
         multiplier=multiplier,
     ).rename(
@@ -168,7 +172,7 @@ def calc_foreign_cost_dual(
     )
 
     res_b = calc_foreign_cost(
-        merged[["date", "net_oi", "close", "vwap_price"]],
+        cost_df[["date", "net_oi", "close", "vwap_price"]],
         price_col="vwap_price",
         multiplier=multiplier,
     ).rename(
@@ -179,6 +183,8 @@ def calc_foreign_cost_dual(
             "realized_billion": "realized_billion_vwap",
         }
     )
+
+    merged = pd.merge(merged, cost_df[["trade_date", "vwap_price"]], on="trade_date", how="left")
 
     for col, fallback in (
         ("night_open", "front_open"),
@@ -237,6 +243,7 @@ def calc_foreign_cost_dual(
             "net_oi",
             "net_oi_change",
             "foreign_oi_3d_chg",
+            "foreign_oi_5d_chg",
             "long_vwap",
             "short_vwap",
             "combined_vwap",
@@ -417,6 +424,37 @@ def calc_foreign_options_metrics(inst_opt_df: pd.DataFrame) -> pd.DataFrame:
     return opt
 
 
+def calc_dealer_options_metrics(inst_opt_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Analyze Dealer (自營商／選擇權莊家) TXO CALL & PUT net OI and net contract value (億元).
+    Useful to contrast whether market makers are positioning opposite to foreign institutions.
+    """
+    if inst_opt_df.empty:
+        return pd.DataFrame()
+
+    dopt = inst_opt_df[inst_opt_df["investor_code"] == "dealer"].copy()
+    if dopt.empty:
+        return pd.DataFrame()
+
+    calls = dopt[dopt["option_type"] == "CALL"].sort_values("trade_date").reset_index(drop=True)
+    puts = dopt[dopt["option_type"] == "PUT"].sort_values("trade_date").reset_index(drop=True)
+
+    def _prep(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
+        out = pd.DataFrame({"trade_date": df["trade_date"]})
+        out[f"dealer_{prefix}_net_oi"] = df["net_oi"].astype(int)
+        out[f"dealer_{prefix}_net_oi_chg"] = df["net_oi"].diff().fillna(0).astype(int)
+        out[f"dealer_{prefix}_net_val_b"] = (df["net_oi_val"] / 1e5).round(2)
+        out[f"dealer_{prefix}_net_val_chg_b"] = out[f"dealer_{prefix}_net_val_b"].diff().fillna(0.0).round(2)
+        return out
+
+    c_df = _prep(calls, "call") if not calls.empty else pd.DataFrame(columns=["trade_date"])
+    p_df = _prep(puts, "put") if not puts.empty else pd.DataFrame(columns=["trade_date"])
+    merged = pd.merge(c_df, p_df, on="trade_date", how="outer").sort_values("trade_date").reset_index(drop=True)
+    if not merged.empty and "dealer_call_net_val_b" in merged.columns and "dealer_put_net_val_b" in merged.columns:
+        merged["dealer_net_bull_val_b"] = (merged["dealer_call_net_val_b"] - merged["dealer_put_net_val_b"]).round(2)
+    return merged
+
+
 def build_options_diagnostic(row: Mapping[str, Any], prev_row: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Build crisp plain-language diagnostics for Foreign Options CALL/PUT (mirroring Image 1 & 2 logic)."""
     put_oi = row.get("put_net_oi")
@@ -564,30 +602,47 @@ def evaluate_market_stance(
     bull_reasons: list[str] = []
     bear_reasons: list[str] = []
 
-    # --- Pillar 1: 外資大台期貨趨勢與成本 (-21 ~ +21) ---
+    # --- Pillar 1: 外資大台相對水位 (Z-Score)＋動能變化＋三大法人合計結構 (-21 ~ +21) ---
     net_oi = int(row["net_oi"])
     oi_3d = float(row.get("foreign_oi_3d_chg")) if pd.notna(row.get("foreign_oi_3d_chg")) else 0.0
+    oi_5d = float(row.get("foreign_oi_5d_chg")) if pd.notna(row.get("foreign_oi_5d_chg")) else 0.0
+    z60 = float(row.get("foreign_oi_z60")) if pd.notna(row.get("foreign_oi_z60")) else 0.0
+    trust_oi = float(row.get("tx_trust_net_oi")) if pd.notna(row.get("tx_trust_net_oi")) else 0.0
+    inst_tot = float(row.get("tx_inst_total_net_oi")) if pd.notna(row.get("tx_inst_total_net_oi")) else 0.0
     buf_vwap = float(row.get("buffer_pts_vwap")) if pd.notna(row.get("buffer_pts_vwap")) else 0.0
 
-    p1 = 0.0
-    # Level of net OI (-14 ~ +14)
-    p1 += float(np.clip(net_oi / 60000.0 * 14.0, -14.0, 14.0))
-    # 3-day momentum (-7 ~ +7)
-    p1 += float(np.clip(oi_3d / 12000.0 * 7.0, -7.0, 7.0))
-    p1 = round(float(np.clip(p1, -21.0, 21.0)), 1)
+    # (a) 60-day relative Z-Score (-8 ~ +8): avoids chronic structural -95k short bias
+    p1_z = float(np.clip(z60 / 2.0 * 8.0, -8.0, 8.0))
+    # (b) 3-day + 5-day momentum (-7 ~ +7)
+    p1_mom = float(np.clip((oi_3d / 10000.0 * 4.5) + (oi_5d / 15000.0 * 2.5), -7.0, 7.0))
+    # (c) Three-Institutional Total TX net OI (-6 ~ +6): accounts for ETF/Trust structural long hedge
+    p1_inst = float(np.clip(inst_tot / 15000.0 * 6.0, -6.0, 6.0))
+    p1 = round(float(np.clip(p1_z + p1_mom + p1_inst, -21.0, 21.0)), 1)
 
-    if net_oi <= -60000:
-        bear_reasons.append(f"外資大台淨空單高達 {net_oi:,} 口（距離 VWAP 成本仍有 {buf_vwap:+,.0f} 點獲利緩衝），空方架構穩固")
-    elif net_oi < 0 and oi_3d >= 5000:
-        bull_reasons.append(f"外資近 3 日回補大台空單 {oi_3d:+,.0f} 口，短線空壓減輕")
+    if z60 <= -1.2:
+        buf_desc = (
+            f"空單已有 {buf_vwap:+,.0f} 點獲利緩衝"
+            if buf_vwap >= 0
+            else f"空單反陷 {buf_vwap:+,.0f} 點套牢壓力"
+        )
+        bear_reasons.append(f"外資大台淨空單達 {net_oi:,} 口（近 60 日相對水位 Z={z60:+.2f} 偏極端，{buf_desc}）")
+    elif z60 >= 1.2:
+        bull_reasons.append(f"外資大台相對近 60 日明顯回補（Z={z60:+.2f}，現為 {net_oi:+,} 口），空方壓盤力道減弱")
     elif net_oi > 0:
         bull_reasons.append(f"外資大台淨多單 {net_oi:+,} 口，期貨主力站多方")
-    if oi_3d <= -5000:
-        bear_reasons.append(f"外資近 3 日持續加空大台 {oi_3d:+,.0f} 口，壓盤意願仍高")
+
+    if oi_3d >= 5000:
+        bull_reasons.append(f"外資近 3 日大舉回補大台 {oi_3d:+,.0f} 口（近 5 日 {oi_5d:+,.0f} 口），短線回補動能強")
+    elif oi_3d <= -5000:
+        bear_reasons.append(f"外資近 3 日持續加空大台 {oi_3d:+,.0f} 口（近 5 日 {oi_5d:+,.0f} 口），壓盤意願偏高")
+
+    if inst_tot >= 8000:
+        bull_reasons.append(f"三大法人大台合計淨多 {inst_tot:+,.0f} 口（投信多單 {trust_oi:+,.0f} 口抵銷外資空單），整體機構偏多")
+    elif inst_tot <= -8000:
+        bear_reasons.append(f"三大法人大台合計淨空 {inst_tot:+,.0f} 口（投信 {trust_oi:+,.0f} 口仍不敵賣壓），整體機構偏空")
 
     p1_note = (
-        f"淨未平倉 {net_oi:+,} 口（近3日 {oi_3d:+,.0f}），"
-        + ("外資重兵壓空、軋空難度高" if net_oi < -50000 else ("外資微幅偏空" if net_oi < 0 else "外資偏多控盤"))
+        f"外資 {net_oi:+,} 口（Z60={z60:+.2f}｜3日 {oi_3d:+,.0f}）｜三大合計 {inst_tot:+,.0f} 口（投信 {trust_oi:+,.0f}）"
     )
 
     # --- Pillar 2: 外資選擇權買賣權 CALL/PUT 口數×金額背離 (-25 ~ +25) ---
@@ -719,7 +774,11 @@ def evaluate_market_stance(
     macro_cal = None
     if macro_bundle:
         tech_list = macro_bundle.get("tech_quotes") or []
-        tech_map = {q["symbol"]: q for q in tech_list if q.get("ok") and q.get("change_pct") is not None}
+        tech_map = {
+            q["symbol"]: q
+            for q in tech_list
+            if q.get("ok") and (q.get("effective_change_pct") is not None or q.get("change_pct") is not None)
+        }
         if tech_map:
             tech_avg = float(macro_bundle.get("tech_avg_pct") or 0.0)
             session_tag = str(macro_bundle.get("tech_session_label") or "美股")
@@ -727,7 +786,10 @@ def evaluate_market_stance(
             snippets = []
             for sym in ("SOXX", "NVDA", "TSM", "AMD", "MU", "ANT"):
                 if sym in tech_map:
-                    snippets.append(f"{sym} {float(tech_map[sym]['change_pct']):+.1f}%")
+                    eff_p = tech_map[sym].get("effective_change_pct")
+                    if eff_p is None:
+                        eff_p = tech_map[sym].get("change_pct")
+                    snippets.append(f"{sym} {float(eff_p):+.1f}%")
             p6_parts.append(f"{session_tag} 7股均值 {tech_avg:+.2f}%（{' / '.join(snippets[:3])}）")
             if tech_avg <= -2.0:
                 bear_reasons.append(
@@ -798,12 +860,12 @@ def evaluate_market_stance(
         summary_plain = "期貨、選擇權買賣權與現貨資金全面偏空，外資空單架構完整且避險升溫，順勢以逢反彈做空為主，嚴禁逆勢抄底。"
 
     pillars = [
-        {"name": "外資大台期貨趨勢與成本", "score": p1, "max_abs": 21, "note": p1_note},
+        {"name": "外資大台相對水位 (Z60)＋動能＋三大法人結構", "score": p1, "max_abs": 21, "note": p1_note},
         {"name": "外資選擇權買賣權（CALL/PUT 口數×金額）", "score": p2, "max_abs": 24, "note": p2_note},
         {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 12, "note": p3_note},
         {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 14, "note": p4_note},
         {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 12, "note": p5_note},
-        {"name": "即時台指夜盤＋美股盤前 LIVE＋重磅總經數據", "score": p6, "max_abs": 17, "note": p6_note},
+        {"name": "即時台指夜盤＋美股 LIVE＋重磅總經數據", "score": p6, "max_abs": 17, "note": p6_note},
     ]
 
     return {
@@ -817,6 +879,95 @@ def evaluate_market_stance(
         "bear_reasons": bear_reasons[:6],
         "options_diag": opt_diag,
         "macro_calendar": macro_cal,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4A-2. 量化多空評分歷史回測與勝率驗證（嚴格無未來函數 No Look-Ahead Bias）
+# ---------------------------------------------------------------------------
+
+def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any]:
+    """
+    Evaluate historical P1~P5 official-chip stance scores day-by-day strictly using data
+    available up to day `t` (zero look-ahead bias), normalized to -100 ~ +100 (dividing by 83.0),
+    and compute 1D / 3D / 5D forward TX futures win rates and average point returns.
+    """
+    if master_df.empty or len(master_df) < 15:
+        return {"available": False}
+
+    df = master_df.sort_values("trade_date", ascending=True).reset_index(drop=True)
+    # P1(21) + P2(24) + P3(12) + P4(14) + P5(12) = 83
+    p1_to_p5_max = 83.0
+
+    rows: list[dict[str, Any]] = []
+    warmup = min(10, max(5, len(df) // 6))
+    for i in range(warmup, len(df)):
+        sub = df.iloc[: i + 1]
+        st_res = evaluate_market_stance(sub, live_tx_quote=None, macro_bundle=None)
+        raw_p1_p5 = sum(float(p["score"]) for p in st_res["pillars"][:5])
+        hist_score = round(float(np.clip(raw_p1_p5 / p1_to_p5_max * 100.0, -100.0, 100.0)), 1)
+        rows.append(
+            {
+                "trade_date": str(df.loc[i, "trade_date"]),
+                "front_close": float(df.loc[i, "front_close"]),
+                "hist_score": hist_score,
+            }
+        )
+
+    hist_df = pd.DataFrame(rows)
+    if hist_df.empty:
+        return {"available": False}
+
+    for h in (1, 3, 5):
+        fwd_close = hist_df["front_close"].shift(-h)
+        hist_df[f"ret_{h}d_pts"] = (fwd_close - hist_df["front_close"]).round(1)
+        hist_df[f"ret_{h}d_pct"] = ((fwd_close - hist_df["front_close"]) / hist_df["front_close"] * 100.0).round(2)
+
+    def _summarize(mask: pd.Series, side: str) -> dict[str, Any]:
+        sub_df = hist_df[mask]
+        cnt = int(len(sub_df))
+        out: dict[str, Any] = {"count": cnt}
+        for h in (1, 3, 5):
+            valid = sub_df.dropna(subset=[f"ret_{h}d_pts"])
+            n_val = int(len(valid))
+            if n_val == 0:
+                out[f"n_{h}d"] = 0
+                out[f"win_rate_{h}d"] = None
+                out[f"avg_pts_{h}d"] = None
+                out[f"avg_pct_{h}d"] = None
+            else:
+                pts = valid[f"ret_{h}d_pts"].astype(float)
+                pcts = valid[f"ret_{h}d_pct"].astype(float)
+                if side == "bull":
+                    wins = int((pts > 0).sum())
+                elif side == "bear":
+                    wins = int((pts < 0).sum())
+                else:
+                    wins = int((pts >= 0).sum())
+                out[f"n_{h}d"] = n_val
+                out[f"win_rate_{h}d"] = round(wins / n_val * 100.0, 1)
+                out[f"avg_pts_{h}d"] = round(float(pts.mean()), 1)
+                out[f"avg_pct_{h}d"] = round(float(pcts.mean()), 2)
+        return out
+
+    bull_stats = _summarize(hist_df["hist_score"] >= 12.0, "bull")
+    bear_stats = _summarize(hist_df["hist_score"] <= -12.0, "bear")
+    neut_mask = (hist_df["hist_score"] > -12.0) & (hist_df["hist_score"] < 12.0)
+    neut_stats = _summarize(neut_mask, "neutral")
+    neut_valid_1d = hist_df[neut_mask].dropna(subset=["ret_1d_pts"])
+    neut_stats["avg_abs_1d_pts"] = (
+        round(float(neut_valid_1d["ret_1d_pts"].abs().mean()), 1) if not neut_valid_1d.empty else None
+    )
+
+    return {
+        "available": True,
+        "total_days": int(len(hist_df)),
+        "start_date": str(hist_df["trade_date"].iloc[0]),
+        "end_date": str(hist_df["trade_date"].iloc[-1]),
+        "bullish": bull_stats,
+        "bearish": bear_stats,
+        "neutral": neut_stats,
+        "history_df": hist_df,
     }
 
 
@@ -865,16 +1016,99 @@ def _cluster_price_zones(
     return zones
 
 
+def calc_txo_wall_metrics(opt_oi_walls_df: pd.DataFrame | None) -> dict[str, Any]:
+    """
+    Compute TXO Put/Call OI Ratios (Near-2-Expiries & All Contracts) and Near-Expiry Max Pain Strike
+    directly from `taifex_opt_oi_walls` at zero extra API cost.
+    """
+    if opt_oi_walls_df is None or opt_oi_walls_df.empty:
+        return {
+            "available": False,
+            "wall_date": "",
+            "use_near_oi": False,
+            "pc_oi_ratio_near_pct": None,
+            "pc_oi_ratio_all_pct": None,
+            "pc_sentiment": "無資料",
+            "max_pain_strike": None,
+        }
+
+    wall_date = str(opt_oi_walls_df["trade_date"].max())
+    w_latest = opt_oi_walls_df[opt_oi_walls_df["trade_date"] == wall_date].copy()
+    if w_latest.empty:
+        return {
+            "available": False,
+            "wall_date": wall_date,
+            "use_near_oi": False,
+            "pc_oi_ratio_near_pct": None,
+            "pc_oi_ratio_all_pct": None,
+            "pc_sentiment": "無資料",
+            "max_pain_strike": None,
+        }
+
+    call_near = int(w_latest.loc[w_latest["option_type"] == "CALL", "near_oi"].sum())
+    put_near = int(w_latest.loc[w_latest["option_type"] == "PUT", "near_oi"].sum())
+    call_all = int(w_latest.loc[w_latest["option_type"] == "CALL", "oi"].sum())
+    put_all = int(w_latest.loc[w_latest["option_type"] == "PUT", "oi"].sum())
+
+    use_near = (call_near + put_near) > 0
+    pc_near = round((put_near / call_near) * 100.0, 1) if call_near > 0 else None
+    pc_all = round((put_all / call_all) * 100.0, 1) if call_all > 0 else None
+
+    primary_pc = pc_near if pc_near is not None else pc_all
+    if primary_pc is None:
+        pc_sent = "中性均衡"
+    elif primary_pc >= 120.0:
+        pc_sent = "偏多支撐（賣 Put 積極 >120%）"
+    elif primary_pc <= 90.0:
+        pc_sent = "偏空壓抑（賣 Call 積極 <90%）"
+    else:
+        pc_sent = "多空均衡（90%~120%）"
+
+    # Compute Max Pain using near_oi (fallback to oi if near_oi empty)
+    oi_col = "near_oi" if use_near else "oi"
+    w_nz = w_latest[w_latest[oi_col] > 0]
+    max_pain_strike: int | None = None
+    if not w_nz.empty:
+        strikes = sorted(int(s) for s in w_nz["strike"].unique())
+        calls_arr = w_nz[w_nz["option_type"] == "CALL"][["strike", oi_col]].to_numpy(dtype=float)
+        puts_arr = w_nz[w_nz["option_type"] == "PUT"][["strike", oi_col]].to_numpy(dtype=float)
+        best_s = strikes[0]
+        best_pain = float("inf")
+        for s in strikes:
+            c_pain = float(np.sum(np.maximum(0.0, s - calls_arr[:, 0]) * calls_arr[:, 1])) if len(calls_arr) else 0.0
+            p_pain = float(np.sum(np.maximum(0.0, puts_arr[:, 0] - s) * puts_arr[:, 1])) if len(puts_arr) else 0.0
+            tot_pain = c_pain + p_pain
+            if tot_pain < best_pain:
+                best_pain = tot_pain
+                best_s = s
+        max_pain_strike = int(best_s)
+
+    return {
+        "available": True,
+        "wall_date": wall_date,
+        "use_near_oi": use_near,
+        "pc_oi_ratio_near_pct": pc_near,
+        "pc_oi_ratio_all_pct": pc_all,
+        "pc_sentiment": pc_sent,
+        "max_pain_strike": max_pain_strike,
+        "call_near_total": call_near,
+        "put_near_total": put_near,
+        "call_all_total": call_all,
+        "put_all_total": put_all,
+    }
+
+
 def estimate_key_support_resistance(
     master_df: pd.DataFrame,
     opt_oi_walls_df: pd.DataFrame | None = None,
     live_tx_quote: Mapping[str, Any] | None = None,
     macro_bundle: Mapping[str, Any] | None = None,
+    wall_mode: str = "near",
 ) -> dict[str, Any]:
     """
-    Synthesize TXO CALL/PUT Strike Max OI Walls, Foreign VWAP Cost, TX Full MAs (5/10/20/60),
-    TX Full Swing High/Low, Classic Pivot Points, and Live US Pre-Market implied gap
-    to estimate 2 Resistance levels (R1短壓 / R2強力難突破天花板) and 2 Support levels (S1短撐 / S2強力鐵板地板).
+    Synthesize TXO CALL/PUT Strike Max OI Walls (prioritizing near-2-expiry `near_oi` battlefield),
+    Foreign VWAP Cost, TX Full MAs (5/10/20/60), TX Full Swing High/Low, Classic Pivot Points,
+    and Live US Tech effective move to estimate R2 / R1 / S1 / S2 + P/C Ratio + Max Pain.
     """
     if master_df.empty:
         return {"available": False}
@@ -885,7 +1119,7 @@ def estimate_key_support_resistance(
     ref_px = float(live_active["last"]) if live_active else float(latest["all_close"])
     day_close = float(latest["front_close"])
 
-    # Technical levels from TX Full (all_high / all_low / all_close)
+    # Technical levels from TX Full (all_high / all_low / all_close) — always computed on FULL non-truncated history!
     closes = df["all_close"].astype(float)
     ma5 = float(closes.tail(5).mean())
     ma10 = float(closes.tail(10).mean())
@@ -919,39 +1153,56 @@ def estimate_key_support_resistance(
         elif px < ref_px - 70.0 and px >= ref_px - 6000.0:
             sup_candidates.append({"price": float(px), "weight": weight, "reason": reason, "is_opt_wall": is_opt_wall})
 
-    # 1. TXO Strike Max OI Walls (highest institutional authority!)
+    # 1. TXO Strike Max OI Walls — prioritize near-2-expiry `near_oi` battlefield (fallback to `oi`)
+    wall_metrics = calc_txo_wall_metrics(opt_oi_walls_df)
     top_call_walls: list[dict[str, Any]] = []
     top_put_walls: list[dict[str, Any]] = []
     wall_chart_df = pd.DataFrame()
-    wall_date = ""
+    wall_date = wall_metrics.get("wall_date", "")
+    use_near_for_walls = bool(wall_mode == "near" and wall_metrics.get("use_near_oi"))
+    oi_col = "near_oi" if use_near_for_walls else "oi"
 
-    if opt_oi_walls_df is not None and not opt_oi_walls_df.empty:
-        wall_date = str(opt_oi_walls_df["trade_date"].max())
+    if opt_oi_walls_df is not None and not opt_oi_walls_df.empty and wall_date:
         w_latest = opt_oi_walls_df[opt_oi_walls_df["trade_date"] == wall_date].copy()
         wall_chart_df = w_latest[
             (w_latest["strike"] >= ref_px - 4200) & (w_latest["strike"] <= ref_px + 4800)
         ].copy()
 
-        # Resistance CALL walls above current price
-        calls_above = w_latest[(w_latest["option_type"] == "CALL") & (w_latest["strike"] > ref_px + 80)].sort_values("oi", ascending=False)
+        # Resistance CALL walls above current price (sorted by near_oi first when available)
+        calls_above = w_latest[
+            (w_latest["option_type"] == "CALL") & (w_latest["strike"] > ref_px + 80) & (w_latest[oi_col] > 0)
+        ].sort_values(oi_col, ascending=False)
         for rank, r in enumerate(calls_above.head(5).itertuples()):
             w_val = 4.6 if rank == 0 else (3.6 if rank == 1 else 2.6)
-            _add_candidate(float(r.strike), w_val, f"選擇權 CALL 壓力牆 ({int(r.oi):,}口)", is_opt_wall=True)
+            lbl = (
+                f"選擇權近月 CALL 壓力牆 (近月 {int(r.near_oi):,}口 / 總 {int(r.oi):,}口)"
+                if use_near_for_walls
+                else f"選擇權 CALL 壓力牆 ({int(r.oi):,}口)"
+            )
+            _add_candidate(float(r.strike), w_val, lbl, is_opt_wall=True)
             top_call_walls.append({"strike": int(r.strike), "oi": int(r.oi), "near_oi": int(r.near_oi)})
 
-        # Support PUT walls below current price
-        puts_below = w_latest[(w_latest["option_type"] == "PUT") & (w_latest["strike"] < ref_px - 80)].sort_values("oi", ascending=False)
+        # Support PUT walls below current price (sorted by near_oi first when available)
+        puts_below = w_latest[
+            (w_latest["option_type"] == "PUT") & (w_latest["strike"] < ref_px - 80) & (w_latest[oi_col] > 0)
+        ].sort_values(oi_col, ascending=False)
         for rank, r in enumerate(puts_below.head(5).itertuples()):
             w_val = 4.6 if rank == 0 else (3.6 if rank == 1 else 2.6)
-            _add_candidate(float(r.strike), w_val, f"選擇權 PUT 支撐地板 ({int(r.oi):,}口)", is_opt_wall=True)
+            lbl = (
+                f"選擇權近月 PUT 支撐地板 (近月 {int(r.near_oi):,}口 / 總 {int(r.oi):,}口)"
+                if use_near_for_walls
+                else f"選擇權 PUT 支撐地板 ({int(r.oi):,}口)"
+            )
+            _add_candidate(float(r.strike), w_val, lbl, is_opt_wall=True)
             top_put_walls.append({"strike": int(r.strike), "oi": int(r.oi), "near_oi": int(r.near_oi)})
 
-    # 2. Foreign VWAP holding cost line
-    vwap_cost = float(latest["avg_cost_vwap"])
-    if int(latest["net_oi"]) < -20000 and vwap_cost > ref_px + 100:
-        _add_candidate(vwap_cost, 3.8, f"外資大台空單 VWAP 成本線 ({vwap_cost:,.0f})")
-    elif int(latest["net_oi"]) > 10000 and vwap_cost < ref_px - 100:
-        _add_candidate(vwap_cost, 3.8, f"外資大台多單 VWAP 成本線 ({vwap_cost:,.0f})")
+    # 2. Foreign VWAP holding cost line (handle NaN cleanly)
+    vwap_cost = float(latest["avg_cost_vwap"]) if pd.notna(latest.get("avg_cost_vwap")) else np.nan
+    if pd.notna(vwap_cost):
+        if int(latest["net_oi"]) < -20000 and vwap_cost > ref_px + 100:
+            _add_candidate(vwap_cost, 3.8, f"外資大台空單 VWAP 成本線 ({vwap_cost:,.0f})")
+        elif int(latest["net_oi"]) > 10000 and vwap_cost < ref_px - 100:
+            _add_candidate(vwap_cost, 3.8, f"外資大台多單 VWAP 成本線 ({vwap_cost:,.0f})")
 
     # 3. Moving Averages & Swing Highs/Lows & Pivots
     _add_candidate(ma5, 1.8, f"5 日均線 ({ma5:,.0f})")
@@ -1023,6 +1274,7 @@ def estimate_key_support_resistance(
         "available": True,
         "ref_price": round(ref_px, 1),
         "wall_date": wall_date,
+        "wall_mode_used": "near" if use_near_for_walls else "all",
         "R2": _enrich(r2, "R2"),
         "R1": _enrich(r1, "R1"),
         "S1": _enrich(s1, "S1"),
@@ -1032,6 +1284,10 @@ def estimate_key_support_resistance(
         "ma60": round(ma60, 1),
         "premarket_implied_px": premarket_implied_px,
         "premarket_implied_pts": premarket_implied_pts,
+        "pc_oi_ratio_near_pct": wall_metrics.get("pc_oi_ratio_near_pct"),
+        "pc_oi_ratio_all_pct": wall_metrics.get("pc_oi_ratio_all_pct"),
+        "pc_sentiment": wall_metrics.get("pc_sentiment", ""),
+        "max_pain_strike": wall_metrics.get("max_pain_strike"),
         "top_call_walls": top_call_walls[:4],
         "top_put_walls": top_put_walls[:4],
         "wall_chart_df": wall_chart_df,
@@ -1065,10 +1321,55 @@ def build_master_cockpit_frame(
 
     master = tx_dual.copy()
 
-    # Join Foreign TXO Options CALL & PUT analytics
+    # Join TX Trust / Dealer / Three-Institutional Total Net OI (eliminates chronic foreign-short bias)
+    if not inst_fut.empty:
+        tx_all_inst = inst_fut[inst_fut["product_code"] == "TX"]
+        if not tx_all_inst.empty:
+            tx_piv = (
+                tx_all_inst.pivot_table(
+                    index="trade_date",
+                    columns="investor_code",
+                    values="net_oi",
+                    aggfunc="sum",
+                    fill_value=0,
+                )
+                .reset_index()
+                .sort_values("trade_date", ascending=True)
+            )
+            for col in ("foreign", "trust", "dealer"):
+                if col not in tx_piv.columns:
+                    tx_piv[col] = 0
+            tx_piv["tx_trust_net_oi"] = tx_piv["trust"].astype(int)
+            tx_piv["tx_dealer_net_oi"] = tx_piv["dealer"].astype(int)
+            tx_piv["tx_inst_total_net_oi"] = (tx_piv["foreign"] + tx_piv["trust"] + tx_piv["dealer"]).astype(int)
+            tx_piv["tx_trust_net_chg"] = tx_piv["tx_trust_net_oi"].diff().fillna(0).astype(int)
+            tx_piv["tx_dealer_net_chg"] = tx_piv["tx_dealer_net_oi"].diff().fillna(0).astype(int)
+            tx_piv["tx_inst_total_net_chg"] = tx_piv["tx_inst_total_net_oi"].diff().fillna(0).astype(int)
+            master = pd.merge(
+                master,
+                tx_piv[
+                    [
+                        "trade_date",
+                        "tx_trust_net_oi",
+                        "tx_dealer_net_oi",
+                        "tx_inst_total_net_oi",
+                        "tx_trust_net_chg",
+                        "tx_dealer_net_chg",
+                        "tx_inst_total_net_chg",
+                    ]
+                ],
+                on="trade_date",
+                how="left",
+            )
+
+    # Join Foreign TXO Options CALL & PUT analytics + Dealer (莊家) Options analytics
     opt_df = calc_foreign_options_metrics(inst_opt)
     if not opt_df.empty:
         master = pd.merge(master, opt_df, on="trade_date", how="left")
+
+    dealer_opt_df = calc_dealer_options_metrics(inst_opt)
+    if not dealer_opt_df.empty:
+        master = pd.merge(master, dealer_opt_df, on="trade_date", how="left")
 
     # Join Top-10 Large Traders (with daily change)
     if not large_traders.empty:
@@ -1207,5 +1508,27 @@ def build_master_cockpit_frame(
     master = master.sort_values("trade_date", ascending=True).reset_index(drop=True)
     if "foreign_oi_3d_chg" not in master.columns:
         master["foreign_oi_3d_chg"] = master["net_oi"] - master["net_oi"].shift(3)
+    if "foreign_oi_5d_chg" not in master.columns:
+        master["foreign_oi_5d_chg"] = master["net_oi"] - master["net_oi"].shift(5)
+
+    # 60-day rolling Z-Score of Foreign TX Net OI (min_periods=10, zero-division safe)
+    roll_mean_60 = master["net_oi"].astype(float).rolling(window=60, min_periods=10).mean()
+    roll_std_60 = master["net_oi"].astype(float).rolling(window=60, min_periods=10).std(ddof=0)
+    master["foreign_oi_z60"] = np.where(
+        roll_std_60 > 1e-6,
+        (master["net_oi"].astype(float) - roll_mean_60) / roll_std_60,
+        np.where(roll_mean_60.notna(), 0.0, np.nan),
+    ).round(2)
+
+    # Foreign total TX-equivalent Net OI = TX + MTX/4 + TMF/20
+    mtx_f = master["mtx_foreign_net_oi"].fillna(0.0).astype(float) if "mtx_foreign_net_oi" in master.columns else 0.0
+    tmf_f = master["tmf_foreign_net_oi"].fillna(0.0).astype(float) if "tmf_foreign_net_oi" in master.columns else 0.0
+    master["foreign_tx_equiv_oi"] = (master["net_oi"].astype(float) + mtx_f / 4.0 + tmf_f / 20.0).round(0).astype(int)
+
+    # Front vs Next contract rollover spread & automatic monthly settlement/rollover day flag
+    master["roll_spread_pts"] = (master["next_close"].astype(float) - master["front_close"].astype(float)).round(1)
+    master["is_rollover_day"] = (
+        master["front_month"].shift(-1).notna() & (master["front_month"] != master["front_month"].shift(-1))
+    )
 
     return master

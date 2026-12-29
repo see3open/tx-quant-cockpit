@@ -41,14 +41,17 @@ SYSTEM_INSTRUCTION = """你是一位專精台灣期貨與選擇權籌碼（臺�
 
 
 def _fix_cjk_markdown_bold(md: str) -> str:
-    """Fix CommonMark emphasis edge-case where `**「...」**` renders literal asterisks next to CJK chars."""
+    """Fix CommonMark emphasis edge-cases around CJK brackets and signed numbers (`**-1.2% **`, `（**-2.27%**）`)."""
     if not md:
         return md
     # Move outer CJK brackets outside bold markers: **「foo」** -> 「**foo**」
     md = re.sub(r"\*\*([「『（【《])([^*\n]+?)([」』）】》])\*\*", r"\1**\2**\3", md)
-    # Trim any accidental inner whitespace inside bold spans: **-1.26% ** -> **-1.26%**
+    # Trim accidental inner whitespace inside bold spans: ** -1.26% ** -> **-1.26%**
     md = re.sub(r"\*\*[ \t]+([^*\n]+?)\*\*", r"**\1**", md)
     md = re.sub(r"\*\*([^*\n]+?)[ \t]+\*\*", r"**\1**", md)
+    # Ensure CommonMark left/right flanking succeeds when ** wraps punctuation-starting/ending tokens (+/-, %)
+    md = re.sub(r"([^\s*「『（【《])\*\*([+\-%])", r"\1 **\2", md)
+    md = re.sub(r"([%])\*\*([^\s*」』）】》,，。；：、])", r"\1** \2", md)
     return md
 
 
@@ -129,15 +132,25 @@ def _call_neon_with_fallback(
     client: Any,
     prompt: str,
     previous_interaction_id: str | None = None,
-) -> tuple[Any, str, str, str]:
-    """Always try `gemini-4-neon` first; gracefully fall back only if key is Free Tier (limit:0) or 503."""
-    attempts: list[tuple[str, bool]] = [
-        ("gemini-4-neon", True),
-        ("gemini-4-neon", False),
-        ("gemini-4-hydrogen", False),
-        ("gemini-3.5-flash-lite", False),
-        ("gemini-3.1-flash-lite", False),
-    ]
+    skip_neon: bool = False,
+) -> tuple[Any, str, str, str, bool]:
+    """
+    Try `gemini-4-neon` first unless `skip_neon=True` (e.g., user chose Hydrogen fast mode
+    or session already detected Free Tier `limit: 0` on Neon).
+    Fallback chain lets `gemini-4-hydrogen` try Google Search first before degrading.
+    Returns: (interaction, model_name, grounding_mode, notice, neon_free_tier_blocked)
+    """
+    attempts: list[tuple[str, bool]] = []
+    if not skip_neon:
+        attempts.extend([("gemini-4-neon", True), ("gemini-4-neon", False)])
+    attempts.extend(
+        [
+            ("gemini-4-hydrogen", True),
+            ("gemini-4-hydrogen", False),
+            ("gemini-3.5-flash-lite", False),
+            ("gemini-3.1-flash-lite", False),
+        ]
+    )
     last_error: Exception | None = None
     neon_free_tier_blocked = False
 
@@ -157,14 +170,16 @@ def _call_neon_with_fallback(
             mode = "原生 Google Search + 即時美股/夜盤" if use_search_tool else "即時美股/新聞/台指夜盤聯網檢索"
             notice = ""
             if model_name != "gemini-4-neon":
-                if neon_free_tier_blocked:
+                if skip_neon:
+                    notice = f"目前採快速備援模式（略過 Neon 嘗試），直接使用 `{model_name}` 完成分析。"
+                elif neon_free_tier_blocked:
                     notice = (
                         f"已預設優先呼叫 `gemini-4-neon`，但偵測目前 API Key 屬免費方案（Free Tier 對 Neon 限額為 0），"
                         f"已自動備援 `{model_name}` 完成分析；於 Google AI Studio 開啟計費 (Paid Tier) 即自動直跑 `gemini-4-neon`。"
                     )
                 else:
                     notice = f"`gemini-4-neon` 暫時尖峰滿載，已自動備援 `{model_name}` 完成本次分析。"
-            return interaction, model_name, mode, notice
+            return interaction, model_name, mode, notice, neon_free_tier_blocked
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             err_msg = str(exc).lower()
@@ -183,7 +198,7 @@ def _call_neon_with_fallback(
                             f"目前 API Key 屬免費方案（Free Tier 對 Neon 限額為 0），已自動備援 `{model_name}`；"
                             "於 AI Studio 開啟計費即自動直跑 `gemini-4-neon`。"
                         )
-                    return interaction, model_name, mode, notice
+                    return interaction, model_name, mode, notice, neon_free_tier_blocked
                 except Exception as exc2:  # noqa: BLE001
                     last_error = exc2
             continue
@@ -233,12 +248,13 @@ def build_market_context_snapshot(
 
     lines.extend(
         [
-            f"【外資期貨籌碼】：大台淨未平倉 {_i(latest['net_oi'], signed=True)} 口（日變動 {_i(latest['net_oi_change'], signed=True)} / 近3日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)}）；小台外資 {_i(latest.get('mtx_foreign_net_oi'), signed=True)}（日 {_i(latest.get('mtx_foreign_net_chg'), signed=True)}）；微台外資 {_i(latest.get('tmf_foreign_net_oi'), signed=True)}（日 {_i(latest.get('tmf_foreign_net_chg'), signed=True)}）",
+            f"【外資與三大法人期貨結構】：外資大台淨未平倉 {_i(latest['net_oi'], signed=True)} 口（日 {_i(latest['net_oi_change'], signed=True)} / 3日 {_i(latest.get('foreign_oi_3d_chg'), signed=True)} / 5日 {_i(latest.get('foreign_oi_5d_chg'), signed=True)} / 近60日相對水位 Z={_f(latest.get('foreign_oi_z60'), '+.2f')}）；外資期貨總大台當量 {_i(latest.get('foreign_tx_equiv_oi'), signed=True)} 口（含小台 {_i(latest.get('mtx_foreign_net_oi'), signed=True)}、微台 {_i(latest.get('tmf_foreign_net_oi'), signed=True)}）；投信大台 {_i(latest.get('tx_trust_net_oi'), signed=True)} 口、自營商大台 {_i(latest.get('tx_dealer_net_oi'), signed=True)} 口 → 三大法人大台合計 {_i(latest.get('tx_inst_total_net_oi'), signed=True)} 口；近遠月轉倉價差 {_f(latest.get('roll_spread_pts'), '+.1f')} 點",
             f"【外資大台持倉成本線】：收盤加權 {_f(latest['avg_cost_close'])} ｜ 真實 VWAP {_f(latest['avg_cost_vwap'])}（緩衝 {_f(latest['buffer_pts_vwap'], '+,.0f')} 點、未實現 {_f(latest['unrealized_billion_vwap'], '+,.2f')} 億）",
-            "【★ 外資選擇權買賣權（CALL / PUT 口數 × 金額背離分析）】：",
-            f"  - 買權 CALL：淨未平倉 {_i(latest.get('call_net_oi'), signed=True)} 口（日增減 {_i(latest.get('call_net_oi_chg'), signed=True)}），淨金額 {_f(latest.get('call_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('call_net_val_chg_b'), '+.2f')} 億）",
-            f"  - 賣權 PUT：淨未平倉 {_i(latest.get('put_net_oi'), signed=True)} 口（日增減 {_i(latest.get('put_net_oi_chg'), signed=True)}、連賣 Put 天數 {int(latest.get('put_sp_streak') or 0)} 天），淨金額 {_f(latest.get('put_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('put_net_val_chg_b'), '+.2f')} 億）",
-            f"  - 賣權避險買盤變動：買方未平倉單日增減 {_i(latest.get('put_buy_oi_chg'), signed=True)} 口（現存買方未平倉 {_i(latest.get('put_buy_oi'))} 口 vs 賣方 {_i(latest.get('put_sell_oi'))} 口）",
+            "【★ 外資選擇權買賣權（CALL / PUT 口數 × 金額背離）vs 自營商莊家動向】：",
+            f"  - 外資買權 CALL：淨未平倉 {_i(latest.get('call_net_oi'), signed=True)} 口（日增減 {_i(latest.get('call_net_oi_chg'), signed=True)}），淨金額 {_f(latest.get('call_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('call_net_val_chg_b'), '+.2f')} 億）",
+            f"  - 外資賣權 PUT：淨未平倉 {_i(latest.get('put_net_oi'), signed=True)} 口（日增減 {_i(latest.get('put_net_oi_chg'), signed=True)}、連賣 Put 天數 {int(latest.get('put_sp_streak') or 0)} 天），淨金額 {_f(latest.get('put_net_val_b'), '+.2f')} 億元（日變動 {_f(latest.get('put_net_val_chg_b'), '+.2f')} 億）",
+            f"  - 外資賣權避險買盤變動：買方未平倉單日增減 {_i(latest.get('put_buy_oi_chg'), signed=True)} 口（現存買方未平倉 {_i(latest.get('put_buy_oi'))} 口 vs 賣方 {_i(latest.get('put_sell_oi'))} 口）",
+            f"  - 自營商（莊家）選擇權：CALL {_i(latest.get('dealer_call_net_oi'), signed=True)} 口（淨金額 {_f(latest.get('dealer_call_net_val_b'), '+.2f')} 億）｜ PUT {_i(latest.get('dealer_put_net_oi'), signed=True)} 口（淨金額 {_f(latest.get('dealer_put_net_val_b'), '+.2f')} 億）",
             f"  - 選擇權系統診斷：{stance.get('options_diag', {}).get('headline', '')}",
             f"【台指期十大交易人未平倉】：前十大近月 {_i(latest.get('top10_near_net'), signed=True)}（日 {_i(latest.get('top10_near_chg'), signed=True)}）、特定法人近月 {_i(latest.get('spec_near_net'), signed=True)}（日 {_i(latest.get('spec_near_chg'), signed=True)}）、非特法近月 {_i(latest.get('nonspec_near_net'), signed=True)}（日 {_i(latest.get('nonspec_near_chg'), signed=True)}）；前十大全月 {_i(latest.get('top10_all_net'), signed=True)}",
             f"【散戶反指標】：微台散戶多空比 {_f(latest.get('tmf_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('tmf_retail_net_oi'), signed=True)}）；小台散戶多空比 {_f(latest.get('mtx_retail_ratio_pct'), '+.2f')}%（淨單 {_i(latest.get('mtx_retail_net_oi'), signed=True)}）",
@@ -267,9 +283,13 @@ def build_market_context_snapshot(
                 f"  - 均線參考：5MA {sr_levels['ma5']:,.0f} ｜ 20MA月線 {sr_levels['ma20']:,.0f} ｜ 60MA季線 {sr_levels['ma60']:,.0f}",
             ]
         )
+        if sr_levels.get("pc_oi_ratio_near_pct") is not None or sr_levels.get("max_pain_strike") is not None:
+            lines.append(
+                f"  - TXO 選擇權籌碼結構：近兩週 P/C Ratio {_f(sr_levels.get('pc_oi_ratio_near_pct'), '.1f')}%（全合約 {_f(sr_levels.get('pc_oi_ratio_all_pct'), '.1f')}%｜{sr_levels.get('pc_sentiment', '')}）｜ 近兩週 Max Pain 最大痛點：{_i(sr_levels.get('max_pain_strike'))}"
+            )
         if sr_levels.get("premarket_implied_px"):
             lines.append(
-                f"  - 美股盤前隱含跳空推估價：{sr_levels['premarket_implied_px']:,.0f}（隱含衝擊 {sr_levels['premarket_implied_pts']:+,.0f} 點）"
+                f"  - 美股最新連動隱含跳空推估價：{sr_levels['premarket_implied_px']:,.0f}（隱含衝擊 {sr_levels['premarket_implied_pts']:+,.0f} 點）"
             )
 
     return "\n".join(lines)
@@ -282,6 +302,7 @@ def generate_daily_ai_brief(
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
     sr_levels: Mapping[str, Any] | None = None,
+    skip_neon: bool = False,
 ) -> dict[str, Any]:
     """Generate a plain-language Long vs Short verdict brief using unified Gemini 4 Neon + live grounding."""
     resolved_key = resolve_gemini_api_key(api_key)
@@ -311,9 +332,10 @@ def generate_daily_ai_brief(
 6. **六、操作節奏與多空翻轉觀察條件**（白話指出：站穩哪個壓力才算轉多、跌破哪個支撐會加速下殺，以及重大數據公布前後的避險節奏）
 """
 
-    interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
+    interaction, used_model, grounding_mode, fallback_notice, neon_blocked = _call_neon_with_fallback(
         client=client,
         prompt=prompt,
+        skip_neon=skip_neon,
     )
     output_text = _fix_cjk_markdown_bold((getattr(interaction, "output_text", None) or "").strip())
     queries, sources = _extract_grounding_metadata(interaction)
@@ -341,6 +363,7 @@ def generate_daily_ai_brief(
         "model": model_label,
         "raw_model": used_model,
         "fallback_notice": fallback_notice,
+        "neon_free_tier_blocked": neon_blocked,
         "markdown": output_text,
         "queries": queries,
         "sources": sources,
@@ -360,6 +383,7 @@ def ask_ai_followup(
     macro_bundle: dict[str, Any] | None = None,
     live_tx_quote: dict[str, Any] | None = None,
     sr_levels: Mapping[str, Any] | None = None,
+    skip_neon: bool = False,
 ) -> dict[str, Any]:
     """Answer an interactive Long/Short trader question grounded in TAIFEX Futures+Options + Live US Pre-Market."""
     resolved_key = resolve_gemini_api_key(api_key)
@@ -379,10 +403,11 @@ def ask_ai_followup(
         "請用最淺顯白話、直指「做多或做空方向」的方式回答，並引用具體數據。"
     )
 
-    interaction, used_model, grounding_mode, fallback_notice = _call_neon_with_fallback(
+    interaction, used_model, grounding_mode, fallback_notice, neon_blocked = _call_neon_with_fallback(
         client=client,
         prompt=user_input,
         previous_interaction_id=previous_interaction_id,
+        skip_neon=skip_neon,
     )
     output_text = _fix_cjk_markdown_bold((getattr(interaction, "output_text", None) or "").strip())
     queries, sources = _extract_grounding_metadata(interaction)
@@ -400,4 +425,5 @@ def ask_ai_followup(
         "interaction_id": getattr(interaction, "id", None),
         "model": f"{used_model} ({grounding_mode})",
         "fallback_notice": fallback_notice,
+        "neon_free_tier_blocked": neon_blocked,
     }

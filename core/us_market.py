@@ -500,7 +500,13 @@ def _fetch_live_extended_quote(sym: str, label: str, kind: str) -> dict[str, Any
     """
     Fetch real-time Yahoo Finance v8 quote WITH pre-market & after-hours bars (`includePrePost=true`).
     Detects session state (`盤前 LIVE` / `盤中 LIVE` / `盤後 LIVE` / `24H 期指 LIVE` / `收盤`)
-    and calculates exact % change vs regular market close (or previous close during regular hours).
+    and separates:
+      - `reg_change_pct`: Regular session % change vs previous regular close
+      - `ext_change_pct`: Extended-hours (pre/post) % change vs regular session close
+      - `total_change_pct`: Cumulative % change from previous regular close to live extended price
+      - `effective_change_pct`: True Taiwan-market-impact % change:
+          * Pre-Market (`🌅 盤前 LIVE`): `ext_change_pct` (Taiwan already priced yesterday's US close)
+          * After-Hours / Intraday / 24H Futures / Closed: `total_change_pct` (Taiwan must price full US session + after-hours!)
     """
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym)}?range=1d&interval=5m&includePrePost=true"
     try:
@@ -530,13 +536,19 @@ def _fetch_live_extended_quote(sym: str, label: str, kind: str) -> dict[str, Any
         session_label = "📌 收盤"
         is_extended = False
         ref_px = prev_close_f
+        reg_chg_pct = 0.0
+        ext_chg_pct = 0.0
+        total_chg_pct = 0.0
+        eff_chg_pct = 0.0
 
         if kind == "future":
             session_label = "⚡ 24H 期指 LIVE"
             live_px = last_px if valid_bars else (reg_price_f or 0.0)
             ref_px = prev_close_f or reg_price_f
-            chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
-            reg_chg_pct = chg_pct
+            total_chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+            reg_chg_pct = total_chg_pct
+            ext_chg_pct = 0.0
+            eff_chg_pct = total_chg_pct
         else:
             pre_s, pre_e = pre_p.get("start", 0), pre_p.get("end", 0)
             reg_s, reg_e = reg_p.get("start", 0), reg_p.get("end", 0)
@@ -553,27 +565,65 @@ def _fetch_live_extended_quote(sym: str, label: str, kind: str) -> dict[str, Any
                 is_extended = True
                 live_px = last_px
                 ref_px = reg_price_f or prev_close_f
+                ext_chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+                total_chg_pct = ext_chg_pct
+                eff_chg_pct = ext_chg_pct
             elif post_s and post_e and post_s <= last_ts <= post_e and (reg_time is None or last_ts >= reg_e):
                 session_label = "🌃 盤後 LIVE"
                 is_extended = True
                 live_px = last_px
-                ref_px = reg_price_f or prev_close_f
+                ref_px = prev_close_f or reg_price_f
+                ext_chg_pct = (
+                    ((live_px - reg_price_f) / reg_price_f * 100.0)
+                    if (live_px and reg_price_f)
+                    else 0.0
+                )
+                total_chg_pct = (
+                    ((live_px - prev_close_f) / prev_close_f * 100.0)
+                    if (live_px and prev_close_f)
+                    else ext_chg_pct
+                )
+                eff_chg_pct = total_chg_pct
             elif reg_s and reg_e and reg_s <= last_ts <= reg_e:
                 session_label = "🔥 盤中 LIVE"
                 live_px = reg_price_f if reg_price_f is not None else last_px
                 ref_px = prev_close_f or live_px
+                ext_chg_pct = 0.0
+                total_chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+                reg_chg_pct = total_chg_pct
+                eff_chg_pct = total_chg_pct
             else:
                 if reg_time and last_ts > reg_time + 60 and reg_price_f is not None:
-                    session_label = "🌅 盤前/盤後 LIVE"
-                    is_extended = True
-                    live_px = last_px
-                    ref_px = reg_price_f
+                    # Distinguish post-market vs pre-market even on early-close/holiday sessions
+                    is_post_fallback = bool(reg_e and last_ts >= reg_e)
+                    if is_post_fallback:
+                        session_label = "🌃 盤後 LIVE"
+                        is_extended = True
+                        live_px = last_px
+                        ref_px = prev_close_f or reg_price_f
+                        ext_chg_pct = ((live_px - reg_price_f) / reg_price_f * 100.0) if reg_price_f else 0.0
+                        total_chg_pct = (
+                            ((live_px - prev_close_f) / prev_close_f * 100.0)
+                            if (live_px and prev_close_f)
+                            else ext_chg_pct
+                        )
+                        eff_chg_pct = total_chg_pct
+                    else:
+                        session_label = "🌅 盤前 LIVE"
+                        is_extended = True
+                        live_px = last_px
+                        ref_px = reg_price_f
+                        ext_chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+                        total_chg_pct = ext_chg_pct
+                        eff_chg_pct = ext_chg_pct
                 else:
                     session_label = "📌 收盤"
                     live_px = reg_price_f if reg_price_f is not None else last_px
                     ref_px = prev_close_f or live_px
-
-            chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+                    ext_chg_pct = 0.0
+                    total_chg_pct = ((live_px - ref_px) / ref_px * 100.0) if (live_px and ref_px) else 0.0
+                    reg_chg_pct = total_chg_pct
+                    eff_chg_pct = total_chg_pct
 
         chg_val = (live_px - ref_px) if (live_px is not None and ref_px is not None) else 0.0
 
@@ -588,8 +638,11 @@ def _fetch_live_extended_quote(sym: str, label: str, kind: str) -> dict[str, Any
             "reg_price": round(float(reg_price_f), 2) if reg_price_f is not None else None,
             "ref_price": round(float(ref_px), 2) if ref_px is not None else None,
             "change": round(float(chg_val), 2),
-            "change_pct": round(float(chg_pct), 2),
+            "change_pct": round(float(eff_chg_pct), 2),
             "reg_change_pct": round(float(reg_chg_pct), 2),
+            "ext_change_pct": round(float(ext_chg_pct), 2),
+            "total_change_pct": round(float(total_chg_pct), 2),
+            "effective_change_pct": round(float(eff_chg_pct), 2),
             "as_of": _fmt_tw_time(last_ts or reg_time),
             "ok": live_px is not None and live_px > 0,
         }
@@ -607,6 +660,9 @@ def _fetch_live_extended_quote(sym: str, label: str, kind: str) -> dict[str, Any
             "change": None,
             "change_pct": None,
             "reg_change_pct": None,
+            "ext_change_pct": None,
+            "total_change_pct": None,
+            "effective_change_pct": None,
             "as_of": "",
             "ok": False,
             "error": str(exc),
@@ -751,9 +807,23 @@ def fetch_live_macro_bundle(news_query: str | None = None) -> dict[str, Any]:
             seen_titles.add(key)
             merged_news.append(n)
 
-    # Compute live US tech/semi sentiment across SOXX/NVDA/AMD/TSM/MU/ANT/AVGO
-    core_stocks = [t for t in tech_quotes if t.get("ok") and t["kind"] in ("etf", "stock") and t.get("change_pct") is not None]
-    avg_tech_pct = round(sum(float(t["change_pct"]) for t in core_stocks) / len(core_stocks), 2) if core_stocks else 0.0
+    # Compute live US tech/semi sentiment using `effective_change_pct` across SOXX/NVDA/AMD/TSM/MU/ANT/AVGO
+    core_stocks = [
+        t
+        for t in tech_quotes
+        if t.get("ok")
+        and t["kind"] in ("etf", "stock")
+        and (t.get("effective_change_pct") is not None or t.get("change_pct") is not None)
+    ]
+    avg_tech_pct = (
+        round(
+            sum(float(t.get("effective_change_pct") if t.get("effective_change_pct") is not None else t["change_pct"]) for t in core_stocks)
+            / len(core_stocks),
+            2,
+        )
+        if core_stocks
+        else 0.0
+    )
     any_ext = any(t.get("is_extended") for t in core_stocks)
     active_sessions = [t["session_label"] for t in core_stocks if t.get("session_label")]
     dominant_session = active_sessions[0] if active_sessions else "📌 收盤"
@@ -820,14 +890,16 @@ def format_macro_bundle_text(bundle: dict[str, Any]) -> str:
     )
     for q in bundle.get("tech_quotes", []):
         if q.get("ok"):
-            reg_note = (
-                f"（對照正規收盤 {q['reg_price']:,.2f}）"
-                if q.get("is_extended") and q.get("reg_price") is not None
-                else ""
-            )
-            lines.append(
-                f"  - [{q['session_label']}] {q['label']}：{q['price']:,.2f}（即時 {q['change_pct']:+.2f}%）{reg_note}｜更新 {q['as_of']}"
-            )
+            eff = float(q.get("effective_change_pct") if q.get("effective_change_pct") is not None else (q.get("change_pct") or 0.0))
+            if q.get("session_label") == "🌃 盤後 LIVE":
+                reg_c = float(q.get("reg_change_pct") or 0.0)
+                ext_c = float(q.get("ext_change_pct") or 0.0)
+                detail = f"累計 {eff:+.2f}%（正規盤 {reg_c:+.2f}% ｜ 盤後 {ext_c:+.2f}%）"
+            elif q.get("is_extended") and q.get("reg_price") is not None:
+                detail = f"盤前 {eff:+.2f}%（對照正規收盤 {q['reg_price']:,.2f}）"
+            else:
+                detail = f"即時 {eff:+.2f}%"
+            lines.append(f"  - [{q['session_label']}] {q['label']}：{q['price']:,.2f}（{detail}）｜更新 {q['as_of']}")
 
     # 3. Global Macro Indices, Yields & FX
     lines.append("\n【全球總經大盤、美債殖利率與匯率指標】")

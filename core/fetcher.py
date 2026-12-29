@@ -1657,7 +1657,7 @@ def sync_market_data(
       4) Incrementally sync missing TWSE BFI82U (institutional spot) and MI_MARGN (margin balance) dates.
     """
     init_db(db_path)
-    end_date = end_dt or date.today()
+    end_date = end_dt or datetime.now(tz=TZ_TAIPEI).date()
     if start_dt is None:
         lookback_cal_days = max(110, int(target_trading_days * 1.75) + 15)
         start_date = end_date - timedelta(days=lookback_cal_days)
@@ -1666,6 +1666,11 @@ def sync_market_data(
 
     start_iso = start_date.isoformat()
     end_iso = end_date.isoformat()
+    refresh_cutoff_iso = (
+        (end_date - timedelta(days=max(0, int(force_refresh_recent_days)))).isoformat()
+        if force_refresh_recent_days and force_refresh_recent_days > 0
+        else None
+    )
 
     def _log(msg: str) -> None:
         logger.info(msg)
@@ -1704,7 +1709,7 @@ def sync_market_data(
     for idx, m_start in enumerate(months_to_fetch):
         _log(f"[TWSE] 下載大盤指數與成交值 ({m_start.strftime('%Y/%m')})...")
         try:
-            spot_rows = fetch_twse_spot_month(m_start, session=sess, sleep_sec=0.6)
+            spot_rows = _filter_by_end_date(fetch_twse_spot_month(m_start, session=sess, sleep_sec=0.6), end_iso)
             total_spot_written += upsert_twse_spot_daily(spot_rows, db_path=db_path)
         except Exception as exc:  # noqa: BLE001
             stats["errors"].append(f"TWSE spot {m_start}: {exc}")
@@ -1928,9 +1933,11 @@ def sync_market_data(
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"FinMind TXO OI walls {latest_td}: {exc}")
 
-    # --- Step 5: TWSE BFI82U (institutional spot) for missing trading days only ---
+    # --- Step 5: TWSE BFI82U (institutional spot) for missing or recent refresh-window trading days ---
     existing_bfi_dates = get_existing_dates("twse_inst_spot", db_path=db_path)
-    missing_bfi = [d for d in trading_days if d not in existing_bfi_dates]
+    missing_bfi = [
+        d for d in trading_days if (d not in existing_bfi_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
+    ]
     if missing_bfi:
         _log(f"[TWSE] 增量補齊三大法人現貨買賣超 BFI82U，共 {len(missing_bfi)} 個交易日...")
         bfi_written = 0
@@ -1946,9 +1953,11 @@ def sync_market_data(
             time.sleep(0.55)
         stats["inst_spot_rows"] = bfi_written
 
-    # --- Step 6: TWSE MI_MARGN (margin balance) for missing trading days only ---
+    # --- Step 6: TWSE MI_MARGN (margin balance) for missing or recent refresh-window trading days ---
     existing_margin_dates = get_existing_dates("twse_margin_daily", db_path=db_path)
-    missing_margin = [d for d in trading_days if d not in existing_margin_dates]
+    missing_margin = [
+        d for d in trading_days if (d not in existing_margin_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
+    ]
     if missing_margin:
         _log(f"[TWSE] 增量補齊信用交易融資融券 MI_MARGN，共 {len(missing_margin)} 個交易日...")
         margin_written = 0
