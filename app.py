@@ -64,14 +64,15 @@ html, body, [class*="css"] {
 }
 .stApp { background-color: #0B0F19; color: #E6EDF3; }
 [data-testid="stSidebar"] { background-color: #0F1524; border-right: 1px solid #1E293B; }
-.block-container { padding-top: 1.5rem !important; padding-bottom: 2rem !important; }
+header[data-testid="stHeader"] { background: rgba(11, 15, 25, 0.72) !important; height: 2.4rem !important; }
+.block-container { padding-top: 2.85rem !important; padding-bottom: 2rem !important; }
 
 .cockpit-header {
-    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.7rem;
-    padding: 0.15rem 0 0.7rem 0; border-bottom: 1px solid #1E293B; margin-bottom: 0.8rem;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.6rem;
+    padding: 0.1rem 0 0.65rem 0; border-bottom: 1px solid #1E293B; margin-bottom: 0.75rem;
 }
 .cockpit-title {
-    font-size: 1.48rem; font-weight: 700; letter-spacing: -0.02em; color: #F8FAFC;
+    font-size: 1.34rem; font-weight: 700; letter-spacing: -0.02em; color: #F8FAFC;
     line-height: 1.25; margin: 0;
 }
 .cockpit-sub { font-size: 0.82rem; color: #94A3B8; margin-top: 0.18rem; }
@@ -696,7 +697,7 @@ def render_live_tx_strip_fragment(front_month: str, latest_net_oi: int, latest_v
     act_diff_pct = float(act["diff_pct"])
     diff_badge_str = f"({l_diff:+,.0f} 點 / {act_diff_pct:+.2f}%)"
 
-    strip_col, btn_col = st.columns([6.5, 1.15], vertical_alignment="center")
+    strip_col, btn_col = st.columns([5.9, 1.55], vertical_alignment="center")
     with strip_col:
         st.markdown(
             f'<div class="live-strip">'
@@ -713,7 +714,7 @@ def render_live_tx_strip_fragment(front_month: str, latest_net_oi: int, latest_v
     with btn_col:
         if st.button("⚡ 更新即時價", width="stretch", help="重新抓取最新夜盤／日盤報價", key="btn_refresh_tx_frag"):
             load_cached_live_tx.clear()
-            st.rerun()
+            st.rerun(scope="fragment")
 
 
 latest_vwap_val = float(latest["avg_cost_vwap"]) if pd.notna(latest.get("avg_cost_vwap")) else None
@@ -1424,6 +1425,7 @@ with tab2:
                     line_dash="dot",
                     annotation_text=f"Max Pain {max_pain:,}",
                     annotation_position="top left",
+                    annotation_yshift=10,
                     annotation_font_color=PURPLE,
                 )
             apply_quant_layout(fig_walls, height=370)
@@ -1631,7 +1633,7 @@ def render_us_live_monitor_fragment() -> None:
     with th_r:
         if st.button("⚡ 刷新美股 LIVE", width="stretch", help="重新抓取 Yahoo Finance 最新 5 分 K 延伸時段報價", key="btn_refresh_us_frag"):
             load_cached_macro.clear()
-            st.rerun()
+            st.rerun(scope="fragment")
 
     st.markdown(
         f'<div class="plain-hint">💡 <b>{_e(mb.get("tech_sentiment", ""))}</b> ｜ 抓取時間：{_e(mb.get("fetched_at", ""))}（盤後時段自動顯示「正規盤＋盤後累計總漲跌」，盤前時段顯示「盤前即時變動」）</div>',
