@@ -889,27 +889,55 @@ def evaluate_market_stance(
 def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any]:
     """
     Evaluate historical P1~P5 official-chip stance scores day-by-day strictly using data
-    available up to day `t` (zero look-ahead bias), normalized to -100 ~ +100 (dividing by 83.0),
-    and compute 1D / 3D / 5D forward TX futures win rates and average point returns.
+    available up to day `t` (zero look-ahead bias), dynamically normalized to -100 ~ +100
+    across available pillars on day `t`.
+
+    Computes:
+      1. 1D / 3D / 5D win rate, avg market pts, avg win pts, avg loss pts,
+         Payoff Ratio (Avg Win / |Avg Loss|), Profit Factor (Gross Profit / |Gross Loss|),
+         and Expectancy (pts/trade) for Bullish (>= +12) and Bearish (<= -12) signals.
+      2. Market Environment Regime Split: Above TX 20MA (Bull regime) vs Below TX 20MA (Bear regime).
+      3. Theoretical 1D Strategy Cumulative Points curve (+1 if >=+12, -1 if <=-12, 0 otherwise)
+         vs TX Buy & Hold cumulative points curve (pre-slippage / pre-tax signal validity check).
     """
     if master_df.empty or len(master_df) < 15:
         return {"available": False}
 
     df = master_df.sort_values("trade_date", ascending=True).reset_index(drop=True)
-    # P1(21) + P2(24) + P3(12) + P4(14) + P5(12) = 83
-    p1_to_p5_max = 83.0
+    # Strictly causal TX 20-day moving average for Bull/Bear market regime split
+    tx_ma20 = df["front_close"].astype(float).rolling(window=20, min_periods=10).mean()
 
     rows: list[dict[str, Any]] = []
     warmup = min(10, max(5, len(df) // 6))
     for i in range(warmup, len(df)):
-        sub = df.iloc[: i + 1]
+        # evaluate_market_stance only inspects iloc[-1] and iloc[-2]; all features in df are strictly causal
+        sub = df.iloc[max(0, i - 1) : i + 1]
         st_res = evaluate_market_stance(sub, live_tx_quote=None, macro_bundle=None)
-        raw_p1_p5 = sum(float(p["score"]) for p in st_res["pillars"][:5])
-        hist_score = round(float(np.clip(raw_p1_p5 / p1_to_p5_max * 100.0, -100.0, 100.0)), 1)
+        p1_to_p5 = st_res["pillars"][:5]
+
+        # Dynamically normalize by available pillar max_abs (handles historical dates before large_traders/options)
+        raw_p1_p5 = 0.0
+        avail_max = 0.0
+        for p in p1_to_p5:
+            note = str(p.get("note") or "")
+            if "尚未載入" in note:
+                continue
+            raw_p1_p5 += float(p["score"])
+            avail_max += float(p["max_abs"])
+        if avail_max <= 0:
+            avail_max = 83.0
+        hist_score = round(float(np.clip(raw_p1_p5 / avail_max * 100.0, -100.0, 100.0)), 1)
+
+        close_px = float(df.loc[i, "front_close"])
+        ma20_px = float(tx_ma20.iloc[i]) if pd.notna(tx_ma20.iloc[i]) else close_px
+        regime = "bull_regime" if close_px >= ma20_px else "bear_regime"
+
         rows.append(
             {
                 "trade_date": str(df.loc[i, "trade_date"]),
-                "front_close": float(df.loc[i, "front_close"]),
+                "front_close": close_px,
+                "tx_ma20": round(ma20_px, 1),
+                "regime": regime,
                 "hist_score": hist_score,
             }
         )
@@ -923,41 +951,126 @@ def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any
         hist_df[f"ret_{h}d_pts"] = (fwd_close - hist_df["front_close"]).round(1)
         hist_df[f"ret_{h}d_pct"] = ((fwd_close - hist_df["front_close"]) / hist_df["front_close"] * 100.0).round(2)
 
-    def _summarize(mask: pd.Series, side: str) -> dict[str, Any]:
-        sub_df = hist_df[mask]
-        cnt = int(len(sub_df))
+    # Theoretical 1D Strategy vs Buy & Hold cumulative points (aligned on signal date t, capturing t -> t+1)
+    hist_df["position"] = np.where(
+        hist_df["hist_score"] >= 12.0,
+        1,
+        np.where(hist_df["hist_score"] <= -12.0, -1, 0),
+    )
+    hist_df["strat_1d_pts"] = (hist_df["position"] * hist_df["ret_1d_pts"]).fillna(0.0).round(1)
+    hist_df["bh_1d_pts"] = hist_df["ret_1d_pts"].fillna(0.0).round(1)
+    hist_df["cum_strategy_pts"] = hist_df["strat_1d_pts"].cumsum().round(1)
+    hist_df["cum_buy_hold_pts"] = hist_df["bh_1d_pts"].cumsum().round(1)
+
+    def _calc_dir_metrics(dir_pts: pd.Series) -> dict[str, Any]:
+        n_val = int(len(dir_pts))
+        if n_val == 0:
+            return {
+                "n": 0,
+                "win_rate": None,
+                "avg_win": None,
+                "avg_loss": None,
+                "payoff_ratio": None,
+                "profit_factor": None,
+                "expectancy": None,
+            }
+        wins = dir_pts[dir_pts > 0]
+        losses = dir_pts[dir_pts < 0]
+        win_rate = round(len(wins) / n_val * 100.0, 1)
+        avg_win = round(float(wins.mean()), 1) if len(wins) > 0 else 0.0
+        avg_loss = round(float(losses.mean()), 1) if len(losses) > 0 else 0.0
+        gross_win = float(wins.sum()) if len(wins) > 0 else 0.0
+        gross_loss = abs(float(losses.sum())) if len(losses) > 0 else 0.0
+        payoff = round(avg_win / abs(avg_loss), 2) if avg_loss < 0 else (99.0 if avg_win > 0 else None)
+        pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_win > 0 else None)
+        expectancy = round(float(dir_pts.mean()), 1)
+        return {
+            "n": n_val,
+            "win_rate": win_rate,
+            "avg_win": avg_win,
+            "avg_loss": avg_loss,
+            "payoff_ratio": payoff,
+            "profit_factor": pf,
+            "expectancy": expectancy,
+        }
+
+    def _summarize(sub_frame: pd.DataFrame, side: str) -> dict[str, Any]:
+        cnt = int(len(sub_frame))
         out: dict[str, Any] = {"count": cnt}
         for h in (1, 3, 5):
-            valid = sub_df.dropna(subset=[f"ret_{h}d_pts"])
-            n_val = int(len(valid))
-            if n_val == 0:
+            valid = sub_frame.dropna(subset=[f"ret_{h}d_pts"])
+            if valid.empty:
                 out[f"n_{h}d"] = 0
                 out[f"win_rate_{h}d"] = None
                 out[f"avg_pts_{h}d"] = None
                 out[f"avg_pct_{h}d"] = None
+                out[f"avg_win_{h}d"] = None
+                out[f"avg_loss_{h}d"] = None
+                out[f"payoff_{h}d"] = None
+                out[f"profit_factor_{h}d"] = None
+                out[f"expectancy_{h}d"] = None
             else:
                 pts = valid[f"ret_{h}d_pts"].astype(float)
                 pcts = valid[f"ret_{h}d_pct"].astype(float)
-                if side == "bull":
-                    wins = int((pts > 0).sum())
-                elif side == "bear":
-                    wins = int((pts < 0).sum())
-                else:
-                    wins = int((pts >= 0).sum())
-                out[f"n_{h}d"] = n_val
-                out[f"win_rate_{h}d"] = round(wins / n_val * 100.0, 1)
+                dir_pts = pts if side != "bear" else -pts
+                dm = _calc_dir_metrics(dir_pts)
+                out[f"n_{h}d"] = dm["n"]
+                out[f"win_rate_{h}d"] = dm["win_rate"]
                 out[f"avg_pts_{h}d"] = round(float(pts.mean()), 1)
                 out[f"avg_pct_{h}d"] = round(float(pcts.mean()), 2)
+                out[f"avg_win_{h}d"] = dm["avg_win"]
+                out[f"avg_loss_{h}d"] = dm["avg_loss"]
+                out[f"payoff_{h}d"] = dm["payoff_ratio"]
+                out[f"profit_factor_{h}d"] = dm["profit_factor"]
+                out[f"expectancy_{h}d"] = dm["expectancy"]
         return out
 
-    bull_stats = _summarize(hist_df["hist_score"] >= 12.0, "bull")
-    bear_stats = _summarize(hist_df["hist_score"] <= -12.0, "bear")
-    neut_mask = (hist_df["hist_score"] > -12.0) & (hist_df["hist_score"] < 12.0)
-    neut_stats = _summarize(neut_mask, "neutral")
+    bull_mask = hist_df["hist_score"] >= 12.0
+    bear_mask = hist_df["hist_score"] <= -12.0
+    neut_mask = (~bull_mask) & (~bear_mask)
+
+    bull_stats = _summarize(hist_df[bull_mask], "bull")
+    bear_stats = _summarize(hist_df[bear_mask], "bear")
+    neut_stats = _summarize(hist_df[neut_mask], "neutral")
     neut_valid_1d = hist_df[neut_mask].dropna(subset=["ret_1d_pts"])
     neut_stats["avg_abs_1d_pts"] = (
         round(float(neut_valid_1d["ret_1d_pts"].abs().mean()), 1) if not neut_valid_1d.empty else None
     )
+
+    # Combined Active-Signal Strategy Summary (all days where position != 0 & ret_1d_pts valid)
+    active_1d = hist_df[(hist_df["position"] != 0) & hist_df["ret_1d_pts"].notna()]
+    active_dm = _calc_dir_metrics(active_1d["strat_1d_pts"].astype(float))
+    cum_s = hist_df["cum_strategy_pts"]
+    running_peak = cum_s.cummax()
+    max_dd = round(float((cum_s - running_peak).min()), 1) if not cum_s.empty else 0.0
+    strategy_summary = {
+        "total_trades": active_dm["n"],
+        "win_rate_1d": active_dm["win_rate"],
+        "avg_win_1d": active_dm["avg_win"],
+        "avg_loss_1d": active_dm["avg_loss"],
+        "payoff_1d": active_dm["payoff_ratio"],
+        "profit_factor_1d": active_dm["profit_factor"],
+        "expectancy_1d": active_dm["expectancy"],
+        "cum_strategy_pts": float(cum_s.iloc[-1]) if not cum_s.empty else 0.0,
+        "cum_buy_hold_pts": float(hist_df["cum_buy_hold_pts"].iloc[-1]) if not hist_df.empty else 0.0,
+        "max_drawdown_pts": max_dd,
+    }
+
+    # Market Environment Regime Split (Above TX 20MA vs Below TX 20MA)
+    above_df = hist_df[hist_df["regime"] == "bull_regime"]
+    below_df = hist_df[hist_df["regime"] == "bear_regime"]
+    regime_split = {
+        "above_ma20": {
+            "total_days": int(len(above_df)),
+            "bullish": _summarize(above_df[above_df["hist_score"] >= 12.0], "bull"),
+            "bearish": _summarize(above_df[above_df["hist_score"] <= -12.0], "bear"),
+        },
+        "below_ma20": {
+            "total_days": int(len(below_df)),
+            "bullish": _summarize(below_df[below_df["hist_score"] >= 12.0], "bull"),
+            "bearish": _summarize(below_df[below_df["hist_score"] <= -12.0], "bear"),
+        },
+    }
 
     return {
         "available": True,
@@ -967,6 +1080,8 @@ def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any
         "bullish": bull_stats,
         "bearish": bear_stats,
         "neutral": neut_stats,
+        "strategy_summary": strategy_summary,
+        "regime_split": regime_split,
         "history_df": hist_df,
     }
 

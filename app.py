@@ -391,6 +391,7 @@ def apply_quant_layout(fig: go.Figure, height: int = 520, title: str = "") -> go
         linecolor="#1E293B",
         tickfont=dict(color=MUTED_TEXT, size=11),
         type="category",
+        categoryorder="category ascending",
         nticks=8,
         tickangle=0,
         automargin=True,
@@ -912,6 +913,9 @@ with tab1:
         unsafe_allow_html=True,
     )
 
+    # Explicitly sort full timeline ascending so every trace & annotation aligns oldest-left to newest-right
+    full_dates = sorted(view_df["trade_date"].astype(str).unique().tolist())
+
     fig_main = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.07,
         row_heights=[0.68, 0.32], specs=[[{"secondary_y": False}], [{"secondary_y": True}]],
@@ -919,8 +923,8 @@ with tab1:
     use_vwap_band = cost_display_mode != "僅顯示版本 A（收盤加權）"
     band_cost_col = "avg_cost_vwap" if use_vwap_band else "avg_cost_close"
 
-    # Only fill cost profit band on rows where cost is computed (non-NaN when cost_start_date is set)
-    band_df = view_df.dropna(subset=[band_cost_col])
+    # Only fill cost profit band on contiguous anchored rows (non-NaN when cost_start_date is set)
+    band_df = view_df.dropna(subset=[band_cost_col]).sort_values("trade_date", ascending=True)
     if not band_df.empty:
         fig_main.add_trace(go.Scatter(x=band_df["trade_date"], y=band_df[band_cost_col], mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"), row=1, col=1)
         fig_main.add_trace(go.Scatter(x=band_df["trade_date"], y=band_df[c_col], mode="lines", line=dict(width=0), fill="tonexty", fillcolor="rgba(245,158,11,0.13)", name="外資獲利緩衝區", hoverinfo="skip"), row=1, col=1)
@@ -934,9 +938,9 @@ with tab1:
         row=1, col=1,
     )
     if cost_display_mode in ("雙版本對照（收盤 + 真實 VWAP）", "僅顯示版本 A（收盤加權）"):
-        fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df["avg_cost_close"], mode="lines", name="外資成本 A（收盤）", line=dict(color=CYAN, width=2.2, dash="dash")), row=1, col=1)
+        fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df["avg_cost_close"], mode="lines", connectgaps=False, name="外資成本 A（收盤）", line=dict(color=CYAN, width=2.2, dash="dash")), row=1, col=1)
     if cost_display_mode in ("雙版本對照（收盤 + 真實 VWAP）", "僅顯示版本 B（真實 VWAP）"):
-        fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df["avg_cost_vwap"], mode="lines", name="外資成本 B（真實 VWAP）", line=dict(color=AMBER, width=2.6)), row=1, col=1)
+        fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df["avg_cost_vwap"], mode="lines", connectgaps=False, name="外資成本 B（真實 VWAP）", line=dict(color=AMBER, width=2.6)), row=1, col=1)
     if live_active:
         fig_main.add_hline(y=live_ref_price, line_color=PURPLE, line_width=1.6, line_dash="dot", row=1, col=1, annotation_text=f"{live_tx['active_label']} {live_ref_price:,.0f}", annotation_position="top right", annotation_font_color=PURPLE)
     if show_sr_lines and sr_levels.get("available"):
@@ -986,9 +990,10 @@ with tab1:
 
     fig_main.add_trace(go.Bar(x=view_df["trade_date"], y=view_df["net_oi"], name="外資大台淨未平倉(口)", marker_color=[DOWN_COLOR if v < 0 else UP_COLOR for v in view_df["net_oi"]], opacity=0.65), row=2, col=1, secondary_y=False)
     unreal_col = "unrealized_billion_vwap" if use_vwap_band else "unrealized_billion_close"
-    fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df[unreal_col], mode="lines", name="未實現損益(億元)", line=dict(color=AMBER, width=2.2)), row=2, col=1, secondary_y=True)
+    fig_main.add_trace(go.Scatter(x=view_df["trade_date"], y=view_df[unreal_col], mode="lines", connectgaps=False, name="未實現損益(億元)", line=dict(color=AMBER, width=2.2)), row=2, col=1, secondary_y=True)
 
     apply_quant_layout(fig_main, height=580)
+    fig_main.update_xaxes(type="category", categoryorder="array", categoryarray=full_dates)
     fig_main.update_yaxes(title_text="指數點位", tickformat=",", row=1, col=1)
     fig_main.update_yaxes(title_text="外資淨口數", tickformat=",", row=2, col=1, secondary_y=False)
     fig_main.update_yaxes(title_text="損益 (億元)", row=2, col=1, secondary_y=True, showgrid=False)
@@ -1144,57 +1149,168 @@ with tab1:
         )
         st.dataframe(glossary_df, width="stretch", hide_index=True)
 
-    # (8) Phase 4-2: Historical Stance Backtest & Win-Rate Validation Expander (No Look-Ahead Bias)
-    with st.expander("📊 量化多空評分：過去歷史回測與勝率檢驗（純官方籌碼 P1~P5）", expanded=False):
+    # (8) Phase 4-2 & Phase 5: Deep Historical Stance Backtest (Expectancy, Payoff, PF, Regime Split & Equity Curve)
+    with st.expander("📊 量化多空評分：過去歷史回測、期望值與多空段分層檢驗（純官方籌碼 P1~P5）", expanded=False):
         bt = load_cached_backtest(cache_key=db_cache_key)
         if not bt.get("available"):
             st.info("歷史交易日數尚不足以執行回測（需 >= 15 個交易日）。")
         else:
+            ss = bt.get("strategy_summary") or {}
             st.caption(
-                f"嚴格無未來函數（No Look-Ahead Bias）：逐日僅以當日收盤可得之官方籌碼（P1~P5 歸一化至 ±100）回測 "
+                f"嚴格無未來函數（No Look-Ahead Bias）：逐日僅以當日收盤可得之官方籌碼（P1~P5 動態歸一化至 ±100）回測 "
                 f"`{bt['start_date']}` ~ `{bt['end_date']}` 共 **{bt['total_days']}** 個交易日。"
+                "以下理論策略未扣滑價、手續費與期交稅，僅供量化訊號有效性驗證。"
             )
+
+            # Top 4 Strategy Edge Summary KPIs
+            b1, b2, b3, b4 = st.columns(4)
+            cum_s_pts = float(ss.get("cum_strategy_pts") or 0.0)
+            cum_bh_pts = float(ss.get("cum_buy_hold_pts") or 0.0)
+            exp_1d = ss.get("expectancy_1d")
+            pf_1d = ss.get("profit_factor_1d")
+            with b1:
+                render_kpi_card(
+                    label="理論策略累計點數 (1D 隔日進出)",
+                    value=f"{cum_s_pts:+,.0f} 點",
+                    value_color=UP_COLOR if cum_s_pts > 0 else DOWN_COLOR,
+                    sub_html=f"買進持有對照：<b>{_nw(f'{cum_bh_pts:+,.0f} 點')}</b><br>最大回撤 (MDD)：<b>{_nw(_fmt_num(ss.get('max_drawdown_pts'), ',.0f', ' 點'))}</b>",
+                    plain_text="偏多>=+12 做多、偏空<=-12 做空、觀望空手",
+                )
+            with b2:
+                n_trades_str = f"{int(ss.get('total_trades') or 0)} 次"
+                render_kpi_card(
+                    label="單次訊號期望值 (Expectancy / 1D)",
+                    value=_fmt_num(exp_1d, "+.1f", " 點"),
+                    value_color=UP_COLOR if (exp_1d is not None and exp_1d > 0) else DOWN_COLOR,
+                    sub_html=f"有效出手次數：<b>{_nw(n_trades_str)}</b><br>綜合 1D 勝率：<b>{_nw(_fmt_num(ss.get('win_rate_1d'), '.1f', '%'))}</b>",
+                    plain_text="大於 0 代表平均每次出手具備正向點數優勢",
+                )
+            with b3:
+                render_kpi_card(
+                    label="獲利因子 (Profit Factor / 1D)",
+                    value=_fmt_num(pf_1d, ".2f"),
+                    value_color=UP_COLOR if (pf_1d is not None and pf_1d >= 1.2) else (AMBER if (pf_1d is not None and pf_1d >= 1.0) else DOWN_COLOR),
+                    sub_html=f"總獲利點數 ÷ |總虧損點數|<br>盈虧比 (Payoff)：<b>{_nw(_fmt_num(ss.get('payoff_1d'), '.2f'))}</b>",
+                    plain_text="> 1.2 具統計優勢，> 1.5 為強健系統",
+                )
+            with b4:
+                render_kpi_card(
+                    label="平均賺賠結構 (Avg Win / Loss)",
+                    value=f"+{_fmt_num(ss.get('avg_win_1d'), ',.0f')} / {_fmt_num(ss.get('avg_loss_1d'), ',.0f')}",
+                    value_color=CYAN,
+                    sub_html=f"贏一次平均：<b>{_nw(_fmt_num(ss.get('avg_win_1d'), '+,.1f', ' 點'))}</b><br>輸一次平均：<b>{_nw(_fmt_num(ss.get('avg_loss_1d'), '+,.1f', ' 點'))}</b>",
+                    plain_text="檢視是否「賺大賠小」而非只靠高勝率硬撐",
+                )
 
             def _fmt_wr(stat: dict[str, Any], h: int) -> str:
                 wr = stat.get(f"win_rate_{h}d")
-                ap = stat.get(f"avg_pts_{h}d")
-                if wr is None or ap is None:
+                exp = stat.get(f"expectancy_{h}d")
+                if wr is None or exp is None:
                     return "樣本不足"
-                return f"{wr:.1f}% ({ap:+.1f} 點)"
+                return f"{wr:.1f}% (期望 {exp:+.1f}點)"
 
-            # Clean unified column names for table display
+            def _fmt_ratio(v: Any) -> str:
+                if v is None:
+                    return "—"
+                return "∞" if float(v) >= 99.0 else f"{float(v):.2f}"
+
+            st.markdown('<div class="section-title">1. 訊號勝率、期望值、盈虧比與獲利因子（1D / 3D / 5D）</div>', unsafe_allow_html=True)
             bt_display = pd.DataFrame(
                 [
                     {
                         "訊號區間": "📈 偏多訊號 (分數 >= +12)",
                         "天數": bt["bullish"]["count"],
-                        "1D 方向勝率 / 均點": _fmt_wr(bt["bullish"], 1),
-                        "3D 方向勝率 / 均點": _fmt_wr(bt["bullish"], 3),
-                        "5D 方向勝率 / 均點": _fmt_wr(bt["bullish"], 5),
+                        "1D 勝率 / 期望值": _fmt_wr(bt["bullish"], 1),
+                        "1D 盈虧比 / PF": f"{_fmt_ratio(bt['bullish'].get('payoff_1d'))} / {_fmt_ratio(bt['bullish'].get('profit_factor_1d'))}",
+                        "1D 均賺 / 均賠": f"{_fmt_num(bt['bullish'].get('avg_win_1d'), '+.0f')} / {_fmt_num(bt['bullish'].get('avg_loss_1d'), '+.0f')}",
+                        "3D 勝率 / 期望值": _fmt_wr(bt["bullish"], 3),
+                        "5D 勝率 / 期望值": _fmt_wr(bt["bullish"], 5),
                     },
                     {
                         "訊號區間": "📉 偏空訊號 (分數 <= -12)",
                         "天數": bt["bearish"]["count"],
-                        "1D 方向勝率 / 均點": _fmt_wr(bt["bearish"], 1),
-                        "3D 方向勝率 / 均點": _fmt_wr(bt["bearish"], 3),
-                        "5D 方向勝率 / 均點": _fmt_wr(bt["bearish"], 5),
+                        "1D 勝率 / 期望值": _fmt_wr(bt["bearish"], 1),
+                        "1D 盈虧比 / PF": f"{_fmt_ratio(bt['bearish'].get('payoff_1d'))} / {_fmt_ratio(bt['bearish'].get('profit_factor_1d'))}",
+                        "1D 均賺 / 均賠": f"{_fmt_num(bt['bearish'].get('avg_win_1d'), '+.0f')} / {_fmt_num(bt['bearish'].get('avg_loss_1d'), '+.0f')}",
+                        "3D 勝率 / 期望值": _fmt_wr(bt["bearish"], 3),
+                        "5D 勝率 / 期望值": _fmt_wr(bt["bearish"], 5),
                     },
                     {
                         "訊號區間": "⏸️ 觀望區間 (-12 < 分數 < +12)",
                         "天數": bt["neutral"]["count"],
-                        "1D 方向勝率 / 均點": f"均絕對波動 {_fmt_num(bt['neutral'].get('avg_abs_1d_pts'), ',.0f', ' 點')}（均 {_fmt_num(bt['neutral'].get('avg_pts_1d'), '+.1f')}）",
-                        "3D 方向勝率 / 均點": f"均 {_fmt_num(bt['neutral'].get('avg_pts_3d'), '+.1f', ' 點')}",
-                        "5D 方向勝率 / 均點": f"均 {_fmt_num(bt['neutral'].get('avg_pts_5d'), '+.1f', ' 點')}",
+                        "1D 勝率 / 期望值": f"均絕對波動 {_fmt_num(bt['neutral'].get('avg_abs_1d_pts'), ',.0f', ' 點')}",
+                        "1D 盈虧比 / PF": "空手觀望",
+                        "1D 均賺 / 均賠": f"市場均 {_fmt_num(bt['neutral'].get('avg_pts_1d'), '+.1f')} 點",
+                        "3D 勝率 / 期望值": f"市場均 {_fmt_num(bt['neutral'].get('avg_pts_3d'), '+.1f', ' 點')}",
+                        "5D 勝率 / 期望值": f"市場均 {_fmt_num(bt['neutral'].get('avg_pts_5d'), '+.1f', ' 點')}",
                     },
                 ]
             )
             st.dataframe(bt_display, width="stretch", hide_index=True)
 
-            hdf = bt["history_df"]
+            # Market Environment Regime Split Table (Above 20MA vs Below 20MA)
+            reg = bt.get("regime_split") or {}
+            if reg:
+                st.markdown('<div class="section-title">2. 市場環境分層驗證（20MA 之上多頭段 vs 20MA 之下空頭段）</div>', unsafe_allow_html=True)
+                reg_rows = []
+                for r_key, r_label in [
+                    ("above_ma20", "📈 多頭段（收盤 >= 20MA）"),
+                    ("below_ma20", "📉 空頭段（收盤 < 20MA）"),
+                ]:
+                    r_blk = reg.get(r_key) or {}
+                    for s_key, s_label in [("bullish", "偏多訊號 >= +12"), ("bearish", "偏空訊號 <= -12")]:
+                        st_sub = r_blk.get(s_key) or {}
+                        reg_rows.append(
+                            {
+                                "盤勢環境 (總天數)": f"{r_label} ({r_blk.get('total_days', 0)}天)",
+                                "訊號方向": s_label,
+                                "出手次數": st_sub.get("count", 0),
+                                "1D 勝率 / 期望值": _fmt_wr(st_sub, 1),
+                                "1D 盈虧比 / PF": f"{_fmt_ratio(st_sub.get('payoff_1d'))} / {_fmt_ratio(st_sub.get('profit_factor_1d'))}",
+                                "3D 勝率 / 期望值": _fmt_wr(st_sub, 3),
+                            }
+                        )
+                st.dataframe(pd.DataFrame(reg_rows), width="stretch", hide_index=True)
+
+            hdf = bt["history_df"].sort_values("trade_date", ascending=True)
+            bt_dates = hdf["trade_date"].astype(str).tolist()
+
+            # Chart A: Theoretical Strategy Cumulative Points vs Buy & Hold Curve
+            st.markdown('<div class="section-title">3. 理論策略累計點數 vs 台指期買進持有（Buy & Hold）對照曲線</div>', unsafe_allow_html=True)
+            fig_eq = go.Figure()
+            fig_eq.add_trace(
+                go.Scatter(
+                    x=bt_dates,
+                    y=hdf["cum_strategy_pts"],
+                    mode="lines",
+                    name="量化訊號理論累計點數（>=+12多 / <=-12空）",
+                    line=dict(color=UP_COLOR, width=2.6),
+                    fill="tozeroy",
+                    fillcolor="rgba(255, 83, 112, 0.10)",
+                    hovertemplate="策略累計: %{y:+,.0f} 點<extra></extra>",
+                )
+            )
+            fig_eq.add_trace(
+                go.Scatter(
+                    x=bt_dates,
+                    y=hdf["cum_buy_hold_pts"],
+                    mode="lines",
+                    name="台指期買進持有 (Buy & Hold)",
+                    line=dict(color=CYAN, width=2.0, dash="dash"),
+                    hovertemplate="買進持有: %{y:+,.0f} 點<extra></extra>",
+                )
+            )
+            fig_eq.add_hline(y=0, line_dash="dot", line_color="#64748B")
+            apply_quant_layout(fig_eq, height=340)
+            fig_eq.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates)
+            fig_eq.update_yaxes(title_text="累計點數 (未扣成本)", tickformat=",")
+            st.plotly_chart(fig_eq, width="stretch", theme=None)
+
+            # Chart B: Daily Historical Score Bars vs TX Futures Close
             fig_bt = make_subplots(specs=[[{"secondary_y": True}]])
             fig_bt.add_trace(
                 go.Bar(
-                    x=hdf["trade_date"],
+                    x=bt_dates,
                     y=hdf["hist_score"],
                     name="歷史多空評分 (P1~P5)",
                     marker_color=[UP_COLOR if s >= 12 else (DOWN_COLOR if s <= -12 else "#64748B") for s in hdf["hist_score"]],
@@ -1205,7 +1321,7 @@ with tab1:
             )
             fig_bt.add_trace(
                 go.Scatter(
-                    x=hdf["trade_date"],
+                    x=bt_dates,
                     y=hdf["front_close"],
                     mode="lines",
                     name="台指期收盤價",
@@ -1216,7 +1332,8 @@ with tab1:
             )
             fig_bt.add_hline(y=12, line_dash="dash", line_color=UP_COLOR, secondary_y=True, annotation_text="+12 偏多線")
             fig_bt.add_hline(y=-12, line_dash="dash", line_color=DOWN_COLOR, secondary_y=True, annotation_text="-12 偏空線")
-            apply_quant_layout(fig_bt, height=370)
+            apply_quant_layout(fig_bt, height=350)
+            fig_bt.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates)
             fig_bt.update_yaxes(title_text="台指期收盤價", tickformat=",", secondary_y=False)
             fig_bt.update_yaxes(title_text="歷史多空分數 (±100)", range=[-100, 100], secondary_y=True, showgrid=False)
             st.plotly_chart(fig_bt, width="stretch", theme=None)
@@ -1531,6 +1648,7 @@ with tab2:
                 fig_fd.add_hline(y=0, line_color="#64748B", line_dash="dot")
                 apply_quant_layout(fig_fd, height=230)
                 fig_fd.update_layout(barmode="group", margin=dict(l=45, r=20, t=36, b=36))
+                fig_fd.update_xaxes(type="category", categoryorder="trace")
                 fig_fd.update_yaxes(title_text="億元")
                 st.plotly_chart(fig_fd, width="stretch", theme=None)
 

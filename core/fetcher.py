@@ -765,7 +765,10 @@ def _finmind_query(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    resp = sess.get(FINMIND_API_URL, params=params, headers=headers or None, timeout=30)
+    resp = sess.get(FINMIND_API_URL, params=params, headers=headers or None, timeout=45)
+    if resp.status_code == 429:
+        time.sleep(3.0)
+        resp = sess.get(FINMIND_API_URL, params=params, headers=headers or None, timeout=45)
     resp.raise_for_status()
     payload = resp.json()
     if payload.get("status") not in (200, "200") and payload.get("msg") != "success":
@@ -1643,7 +1646,7 @@ def sync_market_data(
     target_trading_days: int = 60,
     end_dt: date | None = None,
     start_dt: date | None = None,
-    force_refresh_recent_days: int = 3,
+    force_refresh_recent_days: int = 2,
     db_path: str | Path = DEFAULT_DB_PATH,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
@@ -1805,114 +1808,140 @@ def sync_market_data(
 
     legacy_blocked = False
 
-    def _compute_gap_range(existing_set: set[str], ref_days: list[str]) -> tuple[date, date] | None:
-        in_range_existing = [d for d in existing_set if start_iso <= d <= end_iso]
+    def _compute_missing_chunks(
+        existing_set: set[str],
+        ref_days: list[str],
+        chunk_days: int = 89,
+    ) -> list[tuple[date, date]]:
+        """Return only <=chunk_days calendar sub-ranges that actually contain missing trading days."""
         missing = sorted(d for d in ref_days if d not in existing_set)
-        if missing:
-            return date.fromisoformat(missing[0]), date.fromisoformat(missing[-1])
-        if len(in_range_existing) < target_trading_days and not ref_days:
-            return start_date, end_date
-        return None
+        if not missing:
+            in_range_existing = [d for d in existing_set if start_iso <= d <= end_iso]
+            if len(in_range_existing) < target_trading_days and not ref_days:
+                return _date_chunks(start_date, end_date, max_days=chunk_days)
+            return []
+        missing_set = set(missing)
+        raw_chunks = _date_chunks(date.fromisoformat(missing[0]), date.fromisoformat(missing[-1]), max_days=chunk_days)
+        active_chunks: list[tuple[date, date]] = []
+        for c_s, c_e in raw_chunks:
+            cs_iso, ce_iso = c_s.isoformat(), c_e.isoformat()
+            sub_missing = [d for d in missing_set if cs_iso <= d <= ce_iso]
+            if sub_missing:
+                active_chunks.append((date.fromisoformat(min(sub_missing)), date.fromisoformat(max(sub_missing))))
+        return active_chunks
 
-    # 3A. Backfill missing taifex_inst_fut dates
-    inst_gap = _compute_gap_range(get_existing_dates("taifex_inst_fut", db_path=db_path), expected_window)
-    if inst_gap:
-        g_start, g_end = inst_gap
-        _log(f"[歷史補齊] 偵測三大法人期貨缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
-        try:
-            fm_rows = fetch_finmind_inst_fut(g_start, g_end, session=sess)
-            if fm_rows:
-                written = upsert_taifex_inst_fut(fm_rows, db_path=db_path)
-                stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
-                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
-                _log(f"[FinMind] 三大法人期貨補齊 {written} 筆")
-        except Exception as exc:  # noqa: BLE001
-            stats["errors"].append(f"FinMind inst_fut backfill ({g_start}~{g_end}): {exc}")
-            if not legacy_blocked:
-                try:
-                    leg_rows = fetch_taifex_inst_fut(g_start, g_end, session=sess, sleep_sec=1.0)
-                    if leg_rows:
-                        written = upsert_taifex_inst_fut(leg_rows, db_path=db_path)
-                        stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
-                except TaifexLegacyBlockedError as cf_exc:
-                    legacy_blocked = True
-                    stats["errors"].append(str(cf_exc))
-                except Exception as leg_exc:  # noqa: BLE001
-                    stats["errors"].append(f"Legacy inst_fut backfill: {leg_exc}")
+    # 3A. Backfill missing taifex_inst_fut dates (chunked <=89 days to avoid FinMind timeout/429)
+    inst_chunks = _compute_missing_chunks(get_existing_dates("taifex_inst_fut", db_path=db_path), expected_window, chunk_days=89)
+    if inst_chunks:
+        _log(f"[歷史補齊] 偵測三大法人期貨缺口，分 {len(inst_chunks)} 段透過 FinMind 公開 API 安全補齊...")
+        for c_idx, (g_start, g_end) in enumerate(inst_chunks, 1):
+            try:
+                _log(f"[FinMind] 三大法人期貨補齊段 {c_idx}/{len(inst_chunks)} ({g_start} ~ {g_end})...")
+                fm_rows = fetch_finmind_inst_fut(g_start, g_end, session=sess, sleep_sec=0.55)
+                if fm_rows:
+                    written = upsert_taifex_inst_fut(fm_rows, db_path=db_path)
+                    stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
+                    stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                    _log(f"[FinMind] 三大法人期貨寫入 {written} 筆")
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"].append(f"FinMind inst_fut backfill ({g_start}~{g_end}): {exc}")
+                if not legacy_blocked:
+                    try:
+                        leg_rows = fetch_taifex_inst_fut(g_start, g_end, session=sess, sleep_sec=1.0)
+                        if leg_rows:
+                            written = upsert_taifex_inst_fut(leg_rows, db_path=db_path)
+                            stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + written
+                    except TaifexLegacyBlockedError as cf_exc:
+                        legacy_blocked = True
+                        stats["errors"].append(str(cf_exc))
+                    except Exception as leg_exc:  # noqa: BLE001
+                        stats["errors"].append(f"Legacy inst_fut backfill: {leg_exc}")
+            if c_idx < len(inst_chunks):
+                time.sleep(0.75)
 
-    # 3B. Backfill missing taifex_inst_opt dates
-    opt_gap = _compute_gap_range(get_existing_dates("taifex_inst_opt", db_path=db_path), expected_window)
-    if opt_gap:
-        g_start, g_end = opt_gap
-        _log(f"[歷史補齊] 偵測三大法人選擇權缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
-        try:
-            fm_rows = fetch_finmind_inst_opt(g_start, g_end, session=sess)
-            if fm_rows:
-                written = upsert_taifex_inst_opt(fm_rows, db_path=db_path)
-                stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
-                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
-                _log(f"[FinMind] 三大法人選擇權補齊 {written} 筆")
-        except Exception as exc:  # noqa: BLE001
-            stats["errors"].append(f"FinMind inst_opt backfill ({g_start}~{g_end}): {exc}")
-            if not legacy_blocked:
-                try:
-                    leg_rows = fetch_taifex_inst_opt(g_start, g_end, session=sess, sleep_sec=1.0)
-                    if leg_rows:
-                        written = upsert_taifex_inst_opt(leg_rows, db_path=db_path)
-                        stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
-                except TaifexLegacyBlockedError as cf_exc:
-                    legacy_blocked = True
-                    stats["errors"].append(str(cf_exc))
-                except Exception as leg_exc:  # noqa: BLE001
-                    stats["errors"].append(f"Legacy inst_opt backfill: {leg_exc}")
+    # 3B. Backfill missing taifex_inst_opt dates (chunked <=89 days)
+    opt_chunks = _compute_missing_chunks(get_existing_dates("taifex_inst_opt", db_path=db_path), expected_window, chunk_days=89)
+    if opt_chunks:
+        _log(f"[歷史補齊] 偵測三大法人選擇權缺口，分 {len(opt_chunks)} 段透過 FinMind 公開 API 安全補齊...")
+        for c_idx, (g_start, g_end) in enumerate(opt_chunks, 1):
+            try:
+                _log(f"[FinMind] 三大法人選擇權補齊段 {c_idx}/{len(opt_chunks)} ({g_start} ~ {g_end})...")
+                fm_rows = fetch_finmind_inst_opt(g_start, g_end, session=sess)
+                if fm_rows:
+                    written = upsert_taifex_inst_opt(fm_rows, db_path=db_path)
+                    stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
+                    stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                    _log(f"[FinMind] 三大法人選擇權寫入 {written} 筆")
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"].append(f"FinMind inst_opt backfill ({g_start}~{g_end}): {exc}")
+                if not legacy_blocked:
+                    try:
+                        leg_rows = fetch_taifex_inst_opt(g_start, g_end, session=sess, sleep_sec=1.0)
+                        if leg_rows:
+                            written = upsert_taifex_inst_opt(leg_rows, db_path=db_path)
+                            stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + written
+                    except TaifexLegacyBlockedError as cf_exc:
+                        legacy_blocked = True
+                        stats["errors"].append(str(cf_exc))
+                    except Exception as leg_exc:  # noqa: BLE001
+                        stats["errors"].append(f"Legacy inst_opt backfill: {leg_exc}")
+            if c_idx < len(opt_chunks):
+                time.sleep(0.75)
 
-    # 3C. Backfill missing taifex_fut_daily (including TX Full night+day columns)
+    # 3C. Backfill missing taifex_fut_daily (including TX Full night+day columns, chunked <=89 days)
     existing_full_dates = get_existing_dates("taifex_fut_daily", where_clause="all_open IS NOT NULL", db_path=db_path)
-    fut_gap = _compute_gap_range(existing_full_dates, expected_window)
-    if fut_gap:
-        g_start, g_end = fut_gap
-        _log(f"[歷史補齊] 偵測期貨日行情缺口 ({g_start} ~ {g_end})，透過 FinMind 公開 API 補齊...")
-        try:
-            c_rows, d_rows = fetch_finmind_daily_futures(g_start, g_end, session=sess)
-            if c_rows:
-                upsert_taifex_fut_contracts(c_rows, db_path=db_path)
-            if d_rows:
-                written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
-                stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
-                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
-                _log(f"[FinMind] 期貨日行情補齊 {written} 筆")
-        except Exception as exc:  # noqa: BLE001
-            stats["errors"].append(f"FinMind fut_daily backfill ({g_start}~{g_end}): {exc}")
-            if not legacy_blocked:
-                try:
-                    c_rows, d_rows = fetch_taifex_daily_futures(g_start, g_end, session=sess, sleep_sec=1.0)
-                    if c_rows:
-                        upsert_taifex_fut_contracts(c_rows, db_path=db_path)
-                    if d_rows:
-                        written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
-                        stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
-                except TaifexLegacyBlockedError as cf_exc:
-                    legacy_blocked = True
-                    stats["errors"].append(str(cf_exc))
-                except Exception as leg_exc:  # noqa: BLE001
-                    stats["errors"].append(f"Legacy fut_daily backfill: {leg_exc}")
+    fut_chunks = _compute_missing_chunks(existing_full_dates, expected_window, chunk_days=89)
+    if fut_chunks:
+        _log(f"[歷史補齊] 偵測期貨日行情缺口，分 {len(fut_chunks)} 段透過 FinMind 公開 API 安全補齊...")
+        for c_idx, (g_start, g_end) in enumerate(fut_chunks, 1):
+            try:
+                _log(f"[FinMind] 期貨日行情補齊段 {c_idx}/{len(fut_chunks)} ({g_start} ~ {g_end})...")
+                c_rows, d_rows = fetch_finmind_daily_futures(g_start, g_end, session=sess, sleep_sec=0.55)
+                if c_rows:
+                    upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+                if d_rows:
+                    written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                    stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
+                    stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind Backfill"
+                    _log(f"[FinMind] 期貨日行情寫入 {written} 筆")
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"].append(f"FinMind fut_daily backfill ({g_start}~{g_end}): {exc}")
+                if not legacy_blocked:
+                    try:
+                        c_rows, d_rows = fetch_taifex_daily_futures(g_start, g_end, session=sess, sleep_sec=1.0)
+                        if c_rows:
+                            upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+                        if d_rows:
+                            written = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                            stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + written
+                    except TaifexLegacyBlockedError as cf_exc:
+                        legacy_blocked = True
+                        stats["errors"].append(str(cf_exc))
+                    except Exception as leg_exc:  # noqa: BLE001
+                        stats["errors"].append(f"Legacy fut_daily backfill: {leg_exc}")
+            if c_idx < len(fut_chunks):
+                time.sleep(0.75)
 
-    # 3D. Backfill missing taifex_large_traders (legacy CSV only; graceful skip if Cloudflare-blocked)
-    lt_gap = _compute_gap_range(get_existing_dates("taifex_large_traders", db_path=db_path), expected_window)
-    if lt_gap and not legacy_blocked:
-        g_start, g_end = lt_gap
-        _log(f"[歷史補齊] 偵測十大交易人缺口 ({g_start} ~ {g_end})，嘗試補齊...")
-        try:
-            lt_rows = fetch_taifex_large_traders(g_start, g_end, session=sess, sleep_sec=1.0)
-            if lt_rows:
-                written = upsert_taifex_large_traders(lt_rows, db_path=db_path)
-                stats["large_traders_rows"] = int(stats["large_traders_rows"]) + written
-                _log(f"[TAIFEX] 十大交易人補齊 {written} 筆")
-        except TaifexLegacyBlockedError as cf_exc:
-            legacy_blocked = True
-            stats["errors"].append(f"十大交易人歷史缺口 ({g_start}~{g_end}) 暫無法補齊：{cf_exc}")
-        except Exception as leg_exc:  # noqa: BLE001
-            stats["errors"].append(f"Legacy large_traders backfill ({g_start}~{g_end}): {leg_exc}")
+    # 3D. Backfill missing taifex_large_traders (legacy CSV only; skip gracefully if Cloudflare-blocked)
+    # Only probe legacy CSV when missing dates fall within the recent 60d window OR explicit backfill; single probe prevents spam
+    lt_chunks = _compute_missing_chunks(get_existing_dates("taifex_large_traders", db_path=db_path), expected_window, chunk_days=28)
+    if lt_chunks and not legacy_blocked:
+        _log(f"[歷史補齊] 偵測十大交易人缺口（共 {len(lt_chunks)} 段），嘗試透過期交所端點補齊...")
+        for g_start, g_end in lt_chunks:
+            if legacy_blocked:
+                break
+            try:
+                lt_rows = fetch_taifex_large_traders(g_start, g_end, session=sess, sleep_sec=1.0)
+                if lt_rows:
+                    written = upsert_taifex_large_traders(lt_rows, db_path=db_path)
+                    stats["large_traders_rows"] = int(stats["large_traders_rows"]) + written
+                    _log(f"[TAIFEX] 十大交易人補齊 {written} 筆 ({g_start}~{g_end})")
+            except TaifexLegacyBlockedError as cf_exc:
+                legacy_blocked = True
+                stats["errors"].append(f"十大交易人歷史缺口 ({g_start}~{g_end}) 暫無法補齊（已自動跳過餘段防 403）：{cf_exc}")
+                break
+            except Exception as leg_exc:  # noqa: BLE001
+                stats["errors"].append(f"Legacy large_traders backfill ({g_start}~{g_end}): {leg_exc}")
 
     # --- Step 4: Derive verified trading days & ensure latest TXO OI walls ---
     trading_days = sorted(
@@ -1933,13 +1962,14 @@ def sync_market_data(
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"FinMind TXO OI walls {latest_td}: {exc}")
 
-    # --- Step 5: TWSE BFI82U (institutional spot) for missing or recent refresh-window trading days ---
+    # --- Step 5: TWSE BFI82U (institutional spot) with adaptive throttling for large backfills ---
     existing_bfi_dates = get_existing_dates("twse_inst_spot", db_path=db_path)
     missing_bfi = [
         d for d in trading_days if (d not in existing_bfi_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
     ]
     if missing_bfi:
-        _log(f"[TWSE] 增量補齊三大法人現貨買賣超 BFI82U，共 {len(missing_bfi)} 個交易日...")
+        bfi_sleep = 0.78 if len(missing_bfi) > 20 else 0.55
+        _log(f"[TWSE] 增量補齊三大法人現貨買賣超 BFI82U，共 {len(missing_bfi)} 個交易日（節流 {bfi_sleep:.2f}s）...")
         bfi_written = 0
         for idx, td in enumerate(missing_bfi, 1):
             try:
@@ -1948,18 +1978,20 @@ def sync_market_data(
                     bfi_written += upsert_twse_inst_spot([rec], db_path=db_path)
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"BFI82U {td}: {exc}")
+                time.sleep(1.5)
             if idx % 15 == 0 or idx == len(missing_bfi):
                 _log(f"[TWSE] BFI82U 進度 {idx}/{len(missing_bfi)}")
-            time.sleep(0.55)
+            time.sleep(bfi_sleep)
         stats["inst_spot_rows"] = bfi_written
 
-    # --- Step 6: TWSE MI_MARGN (margin balance) for missing or recent refresh-window trading days ---
+    # --- Step 6: TWSE MI_MARGN (margin balance) with adaptive throttling for large backfills ---
     existing_margin_dates = get_existing_dates("twse_margin_daily", db_path=db_path)
     missing_margin = [
         d for d in trading_days if (d not in existing_margin_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
     ]
     if missing_margin:
-        _log(f"[TWSE] 增量補齊信用交易融資融券 MI_MARGN，共 {len(missing_margin)} 個交易日...")
+        mg_sleep = 0.78 if len(missing_margin) > 20 else 0.55
+        _log(f"[TWSE] 增量補齊信用交易融資融券 MI_MARGN，共 {len(missing_margin)} 個交易日（節流 {mg_sleep:.2f}s）...")
         margin_written = 0
         for idx, td in enumerate(missing_margin, 1):
             try:
@@ -1968,9 +2000,10 @@ def sync_market_data(
                     margin_written += upsert_twse_margin_daily([rec], db_path=db_path)
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(f"MI_MARGN {td}: {exc}")
+                time.sleep(1.5)
             if idx % 15 == 0 or idx == len(missing_margin):
                 _log(f"[TWSE] MI_MARGN 進度 {idx}/{len(missing_margin)}")
-            time.sleep(0.55)
+            time.sleep(mg_sleep)
         stats["margin_rows"] = margin_written
 
     # Fail loudly ONLY if ALL primary TAIFEX sources failed completely
