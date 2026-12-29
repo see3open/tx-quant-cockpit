@@ -35,9 +35,15 @@ SYSTEM_INSTRUCTION = """你是一位專精台灣期貨與選擇權籌碼（臺�
    - 同理，看買權（CALL）不能只看淨口數，還要看淨金額是否縮水或翻負（避免「口數正但金額負」的假多真壓天花板）。
 2. **全球重磅總經數據驅動邏輯（絕不可遺漏）**：
    - 凡是過去 24 小時剛公布或未來 24 小時內將公布的 S/A 級總經事件（如 **美國核心/整體 PCE、CPI、非農就業 NFP、聯準會 FOMC 利率決議與談話、GDP、ISM PMI、PPI、初領失業金、零售銷售、耐久財訂單、日本央行 BOJ、台灣外銷訂單**），都必須逐項比對「實際值 vs 預期值 vs 前值」，並用白話說明它對聯準會升息／降息預期、美債殖利率（10Y）、美元指數（DXY）、美股科技股與台指期的直接衝擊！
-3. **多維度交叉驗證**：結合外資大台淨空單與 VWAP 成本緩衝、台指期十大特定法人近月動向、微台／小台散戶反指標、外資現貨買賣超、融資近 5 日清洗幅度，以及即時台指夜盤＋美股盤前 LIVE 科技龍頭（SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F）。
-4. **極度白話與乾淨排版**：絕不堆砌生硬術語，也不需要討論保證金追繳或金字塔下單口數；粗體標記 `**文字**` 不要緊貼中文引號 `「` 或 `（` 內側（應寫成「**文字**」而非 **「文字」**），以免 Markdown 解析異常。
-5. 所有數字必須嚴格引用提供的真實數據，絕不可捏造；文末附一行簡短風險揭露（僅供量化研究參考，非投資建議）。"""
+3. **20MA 月線環境實戰風控紀律（必須遵守）**：
+   - 嚴格依據系統提供的「20MA 實戰環境護欄（`regime_context`）」調整節奏：
+     - **站上月線（多頭結構）＋ 偏空訊號**：屬高檔過熱警戒，僅建議 1D 短線避險或減碼多單，不宜重倉抱長空。
+     - **跌破月線（空頭結構）＋ 偏空訊號**：嚴格警告「跌破月線後急跌追空極易遭空頭暴力反彈軋臉」，嚴禁殺低追空，僅待反彈逼近 R1／月線再伺機偏空！
+     - **跌破月線（空頭結構）＋ 偏多訊號**：屬跌深反彈契機，務必以 S1 為防守並分批應對震盪，不可滿倉硬扛。
+     - **站上月線（多頭結構）＋ 偏多訊號**：順勢主升共振，拉回守支撐可積極偏多。
+4. **多維度交叉驗證**：結合外資大台月週期水位 (Z20) 與 VWAP 成本緩衝、台指期十大特定法人近月動向、微台／小台散戶反指標（Z60＋極端護欄）、外資現貨買賣超、融資近 5 日清洗幅度，以及即時台指夜盤＋美股盤前 LIVE 科技龍頭（SOXX/NVDA/AMD/TSM/MU/ANT/AVGO/NQ=F）。
+5. **極度白話與乾淨排版**：絕不堆砌生硬術語，也不需要討論保證金追繳或金字塔下單口數；粗體標記 `**文字**` 不要緊貼中文引號 `「` 或 `（` 內側（應寫成「**文字**」而非 **「文字」**），以免 Markdown 解析異常。
+6. 所有數字必須嚴格引用提供的真實數據，絕不可捏造；文末附一行簡短風險揭露（僅供量化研究參考，非投資建議）。"""
 
 
 def _fix_cjk_markdown_bold(md: str) -> str:
@@ -232,11 +238,24 @@ def build_market_context_snapshot(
     mg_date_tag = str(latest.get("margin_as_of_date") or latest["trade_date"])
     mg_pending_note = "（今日約 21:00 後更新，暫沿用最新已公布日）" if latest.get("margin_is_pending") else ""
 
+    reg_ctx = stance.get("regime_context") or {}
+    reg_line = ""
+    if reg_ctx:
+        reg_line = (
+            f"【★ 20MA 市場環境與實戰風控護欄】：{reg_ctx.get('regime_label', '')}"
+            f"（基準價 {_f(reg_ctx.get('ref_price'), ',.0f')} vs 20MA月線 {_f(reg_ctx.get('tx_ma20'), ',.0f')}，月線乖離 {_f(reg_ctx.get('bias_20d_pct'), '+.2f')}%）"
+            f"｜操作護欄：{reg_ctx.get('tactical_guardrail', '')}"
+        )
+
     lines = [
         f"【最新完整交易日】：{latest['trade_date']}",
         f"【量化多空方向總評分】：{stance.get('score', 0):+.1f} / ±100（系統初步判定：{stance.get('action', '觀望')}）",
-        f"【台指期「全」（夜盤＋日盤合併）】：近月 ({latest['front_month']}) 全日 開 {_f(latest.get('all_open'), ',.0f')} / 高 {_f(latest.get('all_high'), ',.0f')} / 低 {_f(latest.get('all_low'), ',.0f')} / 收 {_f(latest.get('all_close'), ',.0f')}（全盤量 {_i(latest.get('all_volume'))}、夜盤量 {_i(latest.get('night_volume'))}）",
     ]
+    if reg_line:
+        lines.append(reg_line)
+    lines.append(
+        f"【台指期「全」（夜盤＋日盤合併）】：近月 ({latest['front_month']}) 全日 開 {_f(latest.get('all_open'), ',.0f')} / 高 {_f(latest.get('all_high'), ',.0f')} / 低 {_f(latest.get('all_low'), ',.0f')} / 收 {_f(latest.get('all_close'), ',.0f')}（全盤量 {_i(latest.get('all_volume'))}、夜盤量 {_i(latest.get('night_volume'))}）"
+    )
 
     if live_tx_quote and live_tx_quote.get("ok") and live_tx_quote.get("active"):
         act = live_tx_quote["active"]

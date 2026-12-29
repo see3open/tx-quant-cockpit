@@ -126,6 +126,11 @@ header[data-testid="stHeader"] { background: rgba(11, 15, 25, 0.72) !important; 
     display: flex; justify-content: space-between; font-size: 0.73rem; color: #94A3B8;
     font-family: 'JetBrains Mono', monospace;
 }
+.guardrail-bar {
+    margin: 0.42rem 0 0.58rem 0; padding: 0.52rem 0.78rem; border-radius: 9px;
+    border: 1px solid rgba(148, 163, 184, 0.25); border-left-width: 3px;
+    font-size: 0.83rem; line-height: 1.5; color: #F1F5F9;
+}
 
 div[data-testid="stHorizontalBlock"] { align-items: stretch; }
 .kpi-card {
@@ -739,14 +744,38 @@ tab1, tab2, tab3, tab4 = st.tabs(
 # TAB 1: 多空決策總覽（Phase 2-3 重構視覺層級）
 # ===========================================================================
 with tab1:
-    # (1) HERO VERDICT BANNER
+    # (1) HERO VERDICT BANNER (+ Phase 6 20MA Tactical Guardrail Bar)
     gauge_pct = max(2.0, min(98.0, (stance["score"] + 100.0) / 2.0))
+    reg_ctx = stance.get("regime_context") or {}
+    guardrail_html = ""
+    if reg_ctx and reg_ctx.get("tactical_guardrail"):
+        tone = str(reg_ctx.get("guardrail_tone") or "neutral")
+        tone_styles = {
+            "bull": ("rgba(255,83,112,0.12)", "rgba(255,83,112,0.38)", "#FF5370", "#FF8095"),
+            "warn": ("rgba(245,158,11,0.13)", "rgba(245,158,11,0.40)", "#F59E0B", "#FBBF24"),
+            "danger": ("rgba(255,83,112,0.16)", "rgba(255,83,112,0.48)", "#FF5370", "#FDA4AF"),
+            "caution": ("rgba(56,189,248,0.12)", "rgba(56,189,248,0.38)", "#38BDF8", "#7DD3FC"),
+            "neutral": ("rgba(148,163,184,0.10)", "rgba(148,163,184,0.28)", "#94A3B8", "#CBD5E1"),
+        }
+        g_bg, g_bd, g_accent, g_tag_c = tone_styles.get(tone, tone_styles["neutral"])
+        reg_lbl = _e(str(reg_ctx.get("regime_label") or ""))
+        reg_ma20_s = f"{float(reg_ctx.get('tx_ma20') or 0):,.0f}"
+        reg_bias_s = f"{float(reg_ctx.get('bias_20d_pct') or 0):+.2f}%"
+        reg_guard = _e(str(reg_ctx.get("tactical_guardrail") or ""))
+        guardrail_html = (
+            f'<div class="guardrail-bar" style="background:{g_bg};border-color:{g_bd};border-left-color:{g_accent};">'
+            f'<span style="font-weight:700;color:{g_tag_c};">🛡️ 實戰環境護欄｜{reg_lbl}</span> '
+            f'<span class="nowrap" style="font-family:\'JetBrains Mono\',monospace;font-size:0.77rem;color:#CBD5E1;">'
+            f'(20MA {reg_ma20_s}｜乖離 {reg_bias_s})</span>：'
+            f'<span style="color:#F8FAFC;">{reg_guard}</span></div>'
+        )
     st.markdown(
         f'<div class="verdict-hero" style="border-left-color:{stance["verdict_color"]};">'
         f'<div class="verdict-title" style="color:{stance["verdict_color"]};">{_e(stance["verdict_title"])}'
         f'&nbsp;<span class="nowrap" style="font-family:\'JetBrains Mono\',monospace;font-size:0.98rem;background:rgba(148,163,184,0.14);padding:0.16rem 0.58rem;border-radius:8px;">'
         f'多空綜合指數 {stance["score"]:+.1f} / ±100</span></div>'
         f'<div class="verdict-desc">💡 <b>白話結論：</b>{_e(stance["summary_plain"])}</div>'
+        f'{guardrail_html}'
         f'<div class="gauge-track"><div class="gauge-marker" style="left:{gauge_pct:.1f}%;"></div></div>'
         f'<div class="gauge-labels"><span>◀ -100 強力適合做空</span><span>0 震盪觀望</span><span>+100 強力適合做多 ▶</span></div>'
         f"</div>",
@@ -1272,11 +1301,102 @@ with tab1:
                         )
                 st.dataframe(pd.DataFrame(reg_rows), width="stretch", hide_index=True)
 
+            # Phase 6 Step 4.1: Fine-Grained Score Buckets Table
+            buckets = bt.get("score_buckets") or []
+            if buckets:
+                st.markdown('<div class="section-title">3. 精細分箱檢驗表（Score Buckets：極端訊號 vs 溫和訊號威力）</div>', unsafe_allow_html=True)
+                bkt_rows = []
+                for b in buckets:
+                    is_neut = b.get("side") == "neutral"
+                    bkt_rows.append(
+                        {
+                            "評分分箱": b["label"],
+                            "天數 (佔比)": f"{b['count']} 天 ({b['pct_days']:.1f}%)",
+                            "1D 勝率 / 期望值": (
+                                f"市場均 {_fmt_num(b.get('avg_pts_1d'), '+.1f', ' 點')}"
+                                if is_neut
+                                else _fmt_wr(b, 1)
+                            ),
+                            "1D PF": "觀望" if is_neut else _fmt_ratio(b.get("profit_factor_1d")),
+                            "3D 勝率 / 期望值": (
+                                f"市場均 {_fmt_num(b.get('avg_pts_3d'), '+.1f', ' 點')}"
+                                if is_neut
+                                else _fmt_wr(b, 3)
+                            ),
+                            "3D PF": "觀望" if is_neut else _fmt_ratio(b.get("profit_factor_3d")),
+                            "5D 勝率 / 期望值": (
+                                f"市場均 {_fmt_num(b.get('avg_pts_5d'), '+.1f', ' 點')}"
+                                if is_neut
+                                else _fmt_wr(b, 5)
+                            ),
+                            "5D PF": "觀望" if is_neut else _fmt_ratio(b.get("profit_factor_5d")),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(bkt_rows), width="stretch", hide_index=True)
+
+            # Phase 6 Step 4.2: Strict In-Sample (IS 60%) vs Out-of-Sample Blind Test (OOS 40%)
+            is_oos = bt.get("is_oos_split") or {}
+            if is_oos.get("is") and is_oos.get("oos"):
+                st.markdown('<div class="section-title">4. 樣本內 (IS 前 60%) vs 樣本外盲測 (OOS 後 40%) 抗過擬合對照表</div>', unsafe_allow_html=True)
+                is_blk = is_oos["is"]
+                oos_blk = is_oos["oos"]
+                is_s1 = is_blk.get("strategy_1d") or {}
+                oos_s1 = oos_blk.get("strategy_1d") or {}
+                st.caption(
+                    f"**IS ({is_blk['start_date']} ~ {is_blk['end_date']}, {is_blk['total_days']}天)**："
+                    f"分數均值 `{is_blk['score_mean']:+.1f}` / 中位數 `{is_blk['score_median']:+.1f}`｜"
+                    f"1D 策略累計 `{float(is_s1.get('cum_strategy_pts') or 0):+,.0f}` 點（B&H `{float(is_s1.get('cum_buy_hold_pts') or 0):+,.0f}` 點，PF `{_fmt_ratio(is_s1.get('profit_factor'))}`）  \n"
+                    f"**OOS 盲測 ({oos_blk['start_date']} ~ {oos_blk['end_date']}, {oos_blk['total_days']}天)**："
+                    f"分數均值 `{oos_blk['score_mean']:+.1f}` / 中位數 `{oos_blk['score_median']:+.1f}`｜"
+                    f"1D 策略累計 `{float(oos_s1.get('cum_strategy_pts') or 0):+,.0f}` 點（B&H `{float(oos_s1.get('cum_buy_hold_pts') or 0):+,.0f}` 點，PF `{_fmt_ratio(oos_s1.get('profit_factor'))}`）"
+                )
+                io_rows = []
+                for p_key in ("is", "oos"):
+                    p_blk = is_oos[p_key]
+                    p_tag = f"{p_blk['label']} ({p_blk['start_date'][5:]}~{p_blk['end_date'][5:]})"
+                    for s_key, s_lbl in [
+                        ("bullish", "📈 偏多訊號 >= +12"),
+                        ("bearish", "📉 偏空訊號 <= -12"),
+                        ("extreme_bear", "🔻 強空極端 <= -25"),
+                    ]:
+                        st_sub = p_blk.get(s_key) or {}
+                        pct_d = round(st_sub.get("count", 0) / max(1, p_blk["total_days"]) * 100.0, 1)
+                        io_rows.append(
+                            {
+                                "檢驗期間": p_tag,
+                                "訊號類型": s_lbl,
+                                "天數 (佔比)": f"{st_sub.get('count', 0)} ({pct_d:.1f}%)",
+                                "1D 勝率 / 期望值": _fmt_wr(st_sub, 1),
+                                "1D PF": _fmt_ratio(st_sub.get("profit_factor_1d")),
+                                "3D 勝率 / 期望值": _fmt_wr(st_sub, 3),
+                                "3D PF": _fmt_ratio(st_sub.get("profit_factor_3d")),
+                            }
+                        )
+                st.dataframe(pd.DataFrame(io_rows), width="stretch", hide_index=True)
+
+            # Phase 6 Step 4.3: Five-Pillar Distribution Health Table
+            p_health = bt.get("pillar_health") or []
+            if p_health:
+                st.markdown('<div class="section-title">5. 五大維度 250 日分佈健康表（去偏校準檢核：防單邊鎖死偏移）</div>', unsafe_allow_html=True)
+                ph_rows = [
+                    {
+                        "籌碼維度": ph["name"],
+                        "滿分": f"±{ph['max_abs']}",
+                        "均值 (Mean)": f"{ph['mean']:+.2f}",
+                        "中位數 (Median)": f"{ph['median']:+.2f}",
+                        "標準差 (Std)": f"{ph['std']:.2f}",
+                        "P10 ~ P90 區間": f"{ph['p10']:+.1f} ~ {ph['p90']:+.1f}",
+                        "健康狀態": ph["status"],
+                    }
+                    for ph in p_health
+                ]
+                st.dataframe(pd.DataFrame(ph_rows), width="stretch", hide_index=True)
+
             hdf = bt["history_df"].sort_values("trade_date", ascending=True)
             bt_dates = hdf["trade_date"].astype(str).tolist()
 
             # Chart A: Theoretical Strategy Cumulative Points vs Buy & Hold Curve
-            st.markdown('<div class="section-title">3. 理論策略累計點數 vs 台指期買進持有（Buy & Hold）對照曲線</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-title">6. 理論策略累計點數 vs 台指期買進持有（Buy & Hold）對照曲線</div>', unsafe_allow_html=True)
             fig_eq = go.Figure()
             fig_eq.add_trace(
                 go.Scatter(
@@ -1302,7 +1422,7 @@ with tab1:
             )
             fig_eq.add_hline(y=0, line_dash="dot", line_color="#64748B")
             apply_quant_layout(fig_eq, height=340)
-            fig_eq.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates)
+            fig_eq.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates, nticks=7)
             fig_eq.update_yaxes(title_text="累計點數 (未扣成本)", tickformat=",")
             st.plotly_chart(fig_eq, width="stretch", theme=None)
 
@@ -1330,10 +1450,10 @@ with tab1:
                 ),
                 secondary_y=False,
             )
-            fig_bt.add_hline(y=12, line_dash="dash", line_color=UP_COLOR, secondary_y=True, annotation_text="+12 偏多線")
-            fig_bt.add_hline(y=-12, line_dash="dash", line_color=DOWN_COLOR, secondary_y=True, annotation_text="-12 偏空線")
+            fig_bt.add_hline(y=12, line_dash="dash", line_color=UP_COLOR, secondary_y=True, annotation_text="+12 偏多線", annotation_position="top left")
+            fig_bt.add_hline(y=-12, line_dash="dash", line_color=DOWN_COLOR, secondary_y=True, annotation_text="-12 偏空線", annotation_position="bottom left")
             apply_quant_layout(fig_bt, height=350)
-            fig_bt.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates)
+            fig_bt.update_xaxes(type="category", categoryorder="array", categoryarray=bt_dates, nticks=7)
             fig_bt.update_yaxes(title_text="台指期收盤價", tickformat=",", secondary_y=False)
             fig_bt.update_yaxes(title_text="歷史多空分數 (±100)", range=[-100, 100], secondary_y=True, showgrid=False)
             st.plotly_chart(fig_bt, width="stretch", theme=None)

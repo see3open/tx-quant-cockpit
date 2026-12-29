@@ -570,64 +570,79 @@ def build_options_diagnostic(row: Mapping[str, Any], prev_row: Mapping[str, Any]
 # 4. 統一多空決策引擎：「現在這階段適合做多還是做空？」 (-100 ~ +100)
 # ---------------------------------------------------------------------------
 
-def evaluate_market_stance(
-    master_df: pd.DataFrame,
-    live_tx_quote: Mapping[str, Any] | None = None,
-    macro_bundle: Mapping[str, Any] | None = None,
+def _rolling_zscore(
+    series: pd.Series,
+    window: int = 60,
+    min_periods: int = 15,
+) -> pd.Series:
+    """Strictly causal rolling Z-Score (uses only <= t observations, zero-division safe)."""
+    s = series.astype(float)
+    rm = s.rolling(window=window, min_periods=min_periods).mean()
+    rs = s.rolling(window=window, min_periods=min_periods).std(ddof=0)
+    z = np.where(
+        rs > 1e-6,
+        (s - rm) / rs,
+        np.where(rm.notna(), 0.0, np.nan),
+    )
+    return pd.Series(z, index=series.index).round(2)
+
+
+def _score_official_pillars(
+    row: Mapping[str, Any],
+    prev_row: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Synthesize all 6 official pillars into a single unambiguous Long vs Short verdict (-100 ~ +100):
-      1. 外資大台期貨趨勢與成本 (-22 ~ +22)
-      2. 外資選擇權買賣權 CALL/PUT（口數×金額背離 + 避險急買） (-25 ~ +25)
-      3. 台指期十大交易人（特定法人近月） (-13 ~ +13)
-      4. 散戶反指標（微台＋小台多空比） (-15 ~ +15)
-      5. 現貨法人、月線乖離與融資清洗 (-13 ~ +13)
-      6. 即時台指夜盤＋美股費半／台積電 ADR 連動 (-12 ~ +12)
-    """
-    if master_df.empty:
-        return {
-            "score": 0.0,
-            "action": "觀望",
-            "verdict_title": "尚無資料",
-            "verdict_color": "#94A3B8",
-            "summary_plain": "請先同步官方資料。",
-            "pillars": [],
-            "bull_reasons": [],
-            "bear_reasons": [],
-            "options_diag": {"available": False, "headline": "", "severity": "neutral", "bullets": []},
-        }
+    Shared debiased, strictly causal official-chip pillar scoring engine (P1~P5, max ±83).
+    Called identically by BOTH real-time `evaluate_market_stance()` and historical
+    `compute_historical_stance_backtest()` to guarantee 100% live-vs-backtest parity.
 
-    row = master_df.iloc[-1]
-    prev_row = master_df.iloc[-2] if len(master_df) >= 2 else None
+    Design (Zero Look-Ahead, Financial-Logic Debiasing):
+      - P1 (±21): Relative 60d Z-Score (65% Three-Inst Total + 35% Foreign TX to cancel
+                  structural ETF Trust long expansion) + 3d/5d momentum + Three-Inst Z60.
+      - P2 (±24): Relative 60d Options Net Bull Value Z-Score + Daily Options Money Flow
+                  + Symmetric Core Alpha Events (SP value flip / genuine SP floor /
+                  Put buy surge or retreat / Call fake bull / Call value surge or retreat).
+      - P3 (±12): Top-10 Specific Institutional Near-Month Net OI & Daily Change.
+      - P4 (±14): Relative Contrarian Retail Z-Score (-retail_z60) + Symmetric Extreme
+                  Guardrails (TMF > +40% knife-catching vs TMF < 0% capitulation).
+      - P5 (±12): Foreign Spot Net + TAIEX 20MA Bias + 5d Margin Flush.
+    """
     bull_reasons: list[str] = []
     bear_reasons: list[str] = []
 
-    # --- Pillar 1: 外資大台相對水位 (Z-Score)＋動能變化＋三大法人合計結構 (-21 ~ +21) ---
+    # --- Pillar 1: 外資大台月週期水位 (Z20)＋動能變化＋三大法人結構 (-21 ~ +21) ---
     net_oi = int(row["net_oi"])
     oi_3d = float(row.get("foreign_oi_3d_chg")) if pd.notna(row.get("foreign_oi_3d_chg")) else 0.0
     oi_5d = float(row.get("foreign_oi_5d_chg")) if pd.notna(row.get("foreign_oi_5d_chg")) else 0.0
     z60 = float(row.get("foreign_oi_z60")) if pd.notna(row.get("foreign_oi_z60")) else 0.0
+    z20 = float(row.get("foreign_oi_z20")) if pd.notna(row.get("foreign_oi_z20")) else z60
     trust_oi = float(row.get("tx_trust_net_oi")) if pd.notna(row.get("tx_trust_net_oi")) else 0.0
     inst_tot = float(row.get("tx_inst_total_net_oi")) if pd.notna(row.get("tx_inst_total_net_oi")) else 0.0
+    inst_z60_raw = row.get("inst_total_z60")
+    inst_z60 = float(inst_z60_raw) if pd.notna(inst_z60_raw) else 0.0
     buf_vwap = float(row.get("buffer_pts_vwap")) if pd.notna(row.get("buffer_pts_vwap")) else 0.0
 
-    # (a) 60-day relative Z-Score (-8 ~ +8): avoids chronic structural -95k short bias
-    p1_z = float(np.clip(z60 / 2.0 * 8.0, -8.0, 8.0))
-    # (b) 3-day + 5-day momentum (-7 ~ +7)
-    p1_mom = float(np.clip((oi_3d / 10000.0 * 4.5) + (oi_5d / 15000.0 * 2.5), -7.0, 7.0))
-    # (c) Three-Institutional Total TX net OI (-6 ~ +6): accounts for ETF/Trust structural long hedge
-    p1_inst = float(np.clip(inst_tot / 15000.0 * 6.0, -6.0, 6.0))
+    # (a) 20-day TAIFEX monthly settlement-cycle Z-Score (-7 ~ +7): adapts to monthly ETF/rollover shifts
+    p1_z = float(np.clip(z20 / 2.0 * 7.0, -7.0, 7.0))
+    # (b) Short-term 3-day & 5-day foreign flow momentum (-8 ~ +8): pure flow without secular drift
+    p1_mom = float(np.clip((oi_3d / 8000.0 * 5.0) + (oi_5d / 12000.0 * 3.0), -8.0, 8.0))
+    # (c) Balanced Three-Institutional structure (-6 ~ +6): 50% directional level + 50% 60d relative shift
+    p1_inst = float(np.clip((inst_tot / 15000.0 * 3.0) + (inst_z60 / 2.0 * 3.0), -6.0, 6.0))
     p1 = round(float(np.clip(p1_z + p1_mom + p1_inst, -21.0, 21.0)), 1)
 
-    if z60 <= -1.2:
+    if z20 <= -1.2 or z60 <= -1.5:
         buf_desc = (
             f"空單已有 {buf_vwap:+,.0f} 點獲利緩衝"
             if buf_vwap >= 0
             else f"空單反陷 {buf_vwap:+,.0f} 點套牢壓力"
         )
-        bear_reasons.append(f"外資大台淨空單達 {net_oi:,} 口（近 60 日相對水位 Z={z60:+.2f} 偏極端，{buf_desc}）")
-    elif z60 >= 1.2:
-        bull_reasons.append(f"外資大台相對近 60 日明顯回補（Z={z60:+.2f}，現為 {net_oi:+,} 口），空方壓盤力道減弱")
+        bear_reasons.append(
+            f"外資大台淨空單達 {net_oi:,} 口（近月相對水位 Z20={z20:+.2f}／Z60={z60:+.2f}，{buf_desc}）"
+        )
+    elif z20 >= 1.2 or z60 >= 1.2:
+        bull_reasons.append(
+            f"外資大台相對近月週期明顯回補（Z20={z20:+.2f}，現為 {net_oi:+,} 口），空方壓盤力道減弱"
+        )
     elif net_oi > 0:
         bull_reasons.append(f"外資大台淨多單 {net_oi:+,} 口，期貨主力站多方")
 
@@ -642,61 +657,70 @@ def evaluate_market_stance(
         bear_reasons.append(f"三大法人大台合計淨空 {inst_tot:+,.0f} 口（投信 {trust_oi:+,.0f} 口仍不敵賣壓），整體機構偏空")
 
     p1_note = (
-        f"外資 {net_oi:+,} 口（Z60={z60:+.2f}｜3日 {oi_3d:+,.0f}）｜三大合計 {inst_tot:+,.0f} 口（投信 {trust_oi:+,.0f}）"
+        f"外資 {net_oi:+,} 口（Z20={z20:+.2f}｜3日 {oi_3d:+,.0f}）｜三大合計 {inst_tot:+,.0f} 口（投信 {trust_oi:+,.0f}）"
     )
 
-    # --- Pillar 2: 外資選擇權買賣權 CALL/PUT 口數×金額背離 (-25 ~ +25) ---
+    # --- Pillar 2: 外資選擇權買賣權 CALL/PUT 相對水位 × 動能 × 背離事件 (-24 ~ +24) ---
     opt_diag = build_options_diagnostic(row, prev_row)
     p2 = 0.0
-    if opt_diag["available"]:
+    p2_avail = bool(opt_diag["available"])
+    if p2_avail:
         call_oi = int(row["call_net_oi"])
         call_val = float(row["call_net_val_b"])
         call_val_chg = float(row.get("call_net_val_chg_b") or 0.0)
         put_oi = int(row["put_net_oi"])
         put_val = float(row["put_net_val_b"])
+        put_val_chg = float(row.get("put_net_val_chg_b") or 0.0)
         put_buy_chg = int(row.get("put_buy_oi_chg") or 0)
+        opt_z60 = float(row.get("opt_bull_val_z60")) if pd.notna(row.get("opt_bull_val_z60")) else 0.0
+        opt_flow_chg = call_val_chg - put_val_chg
 
-        # CALL contribution (-10 ~ +10)
-        if call_val > 0 and call_oi > 0:
-            p2 += min(10.0, 3.0 + call_val * 0.45)
-            if call_val_chg <= -3.0:
-                p2 -= min(6.0, abs(call_val_chg) * 0.8)
-                bear_reasons.append(f"外資買權 (CALL) 淨金額單日驟縮 {call_val_chg:+.2f} 億，追價多頭撤退")
-            else:
-                bull_reasons.append(f"外資買權 (CALL) 淨買 {call_oi:+,} 口、金額 {call_val:+.2f} 億，仍保有上攻籌碼")
-        elif call_oi > 0 and call_val <= 0:
-            p2 -= 7.0
-            bear_reasons.append(f"外資 CALL 口數正 ({call_oi:+,}) 但金額負 ({call_val:+.2f} 億)，實為賣價平 Call 壓天花板")
-        else:
-            p2 -= min(10.0, 4.0 + abs(call_val) * 0.6)
-            bear_reasons.append(f"外資淨賣買權 (SC {call_oi:+,} 口 / {call_val:+.2f} 億)，上檔封蓋壓力大")
+        # (a) Debiased static level: 60d relative bullish/bearish options money (-12 ~ +12)
+        p2 += float(np.clip(opt_z60 / 2.0 * 12.0, -12.0, 12.0))
+        # (b) Daily net options money flow momentum (-6 ~ +6)
+        p2 += float(np.clip(opt_flow_chg / 3.0 * 6.0, -6.0, 6.0))
 
-        # PUT contribution (-15 ~ +15) — core Image 1 divergence logic!
+        if opt_z60 >= 1.2:
+            bull_reasons.append(
+                f"外資選擇權淨多空資金相對近 60 日顯著偏多（Z60={opt_z60:+.2f}｜CALL {call_val:+.2f}億 / PUT {put_val:+.2f}億）"
+            )
+        elif opt_z60 <= -1.2:
+            bear_reasons.append(
+                f"外資選擇權淨多空資金相對近 60 日顯著偏空防禦（Z60={opt_z60:+.2f}｜CALL {call_val:+.2f}億 / PUT {put_val:+.2f}億）"
+            )
+
+        # (c) Symmetric Core Alpha Divergence & Hedge Events
         if put_oi < 0 and put_val > 0:
             # Classic SP Value Flip Trap! (e.g. 12/22: -2,852 contracts, +0.45B value)
-            p2 -= min(11.0, 6.0 + put_val * 4.0)
+            p2 -= min(8.0, 5.0 + put_val * 3.0)
             bear_reasons.append(
                 f"⚠️ 外資賣 Put 金額翻正（口數 {put_oi:+,} 口但金額 {put_val:+.2f} 億），SP 部位承壓、下方支撐鬆動！"
             )
         elif put_oi < 0 and put_val <= -0.3:
-            # Genuine Short Put bullish floor
-            p2 += min(12.0, 4.0 + abs(put_val) * 3.0)
+            # Genuine Short Put bullish floor (symmetric positive alpha)
+            p2 += min(7.0, 3.5 + abs(put_val) * 2.5)
             bull_reasons.append(f"外資真金白銀賣 Put（SP {put_oi:+,} 口 / 金額 {put_val:+.2f} 億），下檔支撐明確")
-        elif put_oi > 0 and put_val > 0:
-            # Genuine Buy Put bearish attack
-            p2 -= min(14.0, 5.0 + put_val * 3.5)
-            bear_reasons.append(f"外資同步大買 Put（BP {put_oi:+,} 口 / {put_val:+.2f} 億），明確看空避險")
 
-        # Single-day Put Buy OI surge alert (e.g. +9,329 contracts!)
         if put_buy_chg >= 4500:
-            p2 -= min(8.0, 3.0 + (put_buy_chg - 4500) / 1500.0)
+            p2 -= min(7.0, 3.5 + (put_buy_chg - 4500) / 1500.0)
             bear_reasons.append(f"🚨 外資單日急買賣權未平倉 +{put_buy_chg:,} 口避險，提防急殺測試支撐")
         elif put_buy_chg <= -4500:
-            p2 += 4.0
+            p2 += min(7.0, 3.5 + (abs(put_buy_chg) - 4500) / 1500.0)
             bull_reasons.append(f"外資單日大減賣權避險 {put_buy_chg:,} 口，恐慌情緒降溫")
 
+        if call_oi > 0 and call_val <= 0:
+            p2 -= 5.5
+            bear_reasons.append(f"外資 CALL 口數正 ({call_oi:+,}) 但金額負 ({call_val:+.2f} 億)，實為賣價平 Call 壓天花板")
+        elif call_oi > 0 and call_val > 0:
+            if call_val_chg <= -3.0:
+                p2 -= min(5.0, abs(call_val_chg) * 0.7)
+                bear_reasons.append(f"外資買權 (CALL) 淨金額單日驟縮 {call_val_chg:+.2f} 億，追價多頭撤退")
+            elif call_val_chg >= 3.0:
+                p2 += min(5.0, call_val_chg * 0.7)
+                bull_reasons.append(f"外資買權 (CALL) 淨金額單日大增 {call_val_chg:+.2f} 億，積極押注上攻動能")
+
         p2 = round(float(np.clip(p2, -24.0, 24.0)), 1)
-        p2_note = opt_diag["headline"]
+        p2_note = f"{opt_diag['headline']}（淨多空金額 Z60={opt_z60:+.2f}｜單日淨流 {opt_flow_chg:+.2f} 億）"
     else:
         p2_note = "選擇權資料尚未載入"
 
@@ -704,7 +728,8 @@ def evaluate_market_stance(
     spec_near = row.get("spec_near_net")
     spec_near_chg = row.get("spec_near_chg")
     p3 = 0.0
-    if pd.notna(spec_near):
+    p3_avail = bool(pd.notna(spec_near))
+    if p3_avail:
         sn = int(spec_near)
         snc = int(spec_near_chg or 0)
         p3 += float(np.clip(sn / 15000.0 * 8.0, -8.0, 8.0))
@@ -720,18 +745,37 @@ def evaluate_market_stance(
     else:
         p3_note = "十大交易人資料尚未載入"
 
-    # --- Pillar 4: 散戶反指標（微台 TMF + 小台 MTX 多空比） (-14 ~ +14) ---
+    # --- Pillar 4: 散戶反指標（微台 TMF + 小台 MTX 相對水位 Z60 + 極端保護） (-14 ~ +14) ---
     tmf_r = float(row["tmf_retail_ratio_pct"]) if pd.notna(row.get("tmf_retail_ratio_pct")) else 0.0
     mtx_r = float(row["mtx_retail_ratio_pct"]) if pd.notna(row.get("mtx_retail_ratio_pct")) else 0.0
-    combo_retail = tmf_r * 0.65 + mtx_r * 0.35
-    p4 = round(float(np.clip(-combo_retail / 35.0 * 14.0, -14.0, 14.0)), 1)
-    if tmf_r > 35:
-        bear_reasons.append(f"微台散戶多空比達 {tmf_r:+.1f}%（過熱接刀），反指標不利做多")
-    elif tmf_r < -5:
-        bull_reasons.append(f"微台散戶翻空至 {tmf_r:+.1f}%，散戶反指標亮起偏多買訊")
-    p4_note = f"微台 {tmf_r:+.1f}% / 小台 {mtx_r:+.1f}%（" + (
-        "散戶偏多接刀・不利多方" if combo_retail > 15 else ("散戶翻空・有利反彈" if combo_retail < -5 else "散戶籌碼中性")
-    ) + "）"
+    combo_retail = (
+        float(row["combo_retail_pct"])
+        if pd.notna(row.get("combo_retail_pct"))
+        else (tmf_r * 0.65 + mtx_r * 0.35)
+    )
+    retail_z60 = float(row.get("retail_z60")) if pd.notna(row.get("retail_z60")) else 0.0
+
+    # (a) Debiased relative contrarian Z-score (-10 ~ +10): normal mild retail long (~+15%~+20%) scores ~0
+    p4_z = float(np.clip(-retail_z60 / 2.0 * 10.0, -10.0, 10.0))
+    # (b) Symmetric absolute extreme guardrails (-4 ~ +4): aligned with Tab 3 thresholds (>+40% vs <0%)
+    if tmf_r > 40.0:
+        p4_ext = -min(4.0, 1.5 + (tmf_r - 40.0) / 10.0 * 2.5)
+    elif tmf_r < 0.0:
+        p4_ext = min(4.0, 1.5 + abs(tmf_r) / 10.0 * 2.5)
+    else:
+        p4_ext = 0.0
+    p4 = round(float(np.clip(p4_z + p4_ext, -14.0, 14.0)), 1)
+
+    if tmf_r > 40.0 or retail_z60 >= 1.2:
+        bear_reasons.append(f"散戶多空比顯著偏熱（微台 {tmf_r:+.1f}%｜綜合相對近 60 日 Z={retail_z60:+.2f}），反指標不利追多")
+    elif tmf_r < 0.0 or retail_z60 <= -1.2:
+        bull_reasons.append(f"散戶恐慌撤退／翻空（微台 {tmf_r:+.1f}%｜綜合相對近 60 日 Z={retail_z60:+.2f}），散戶反指標有利多方")
+    p4_status = (
+        "散戶過熱接刀・不利多方"
+        if (tmf_r > 40.0 or retail_z60 >= 1.0)
+        else ("散戶退潮翻空・有利反彈" if (tmf_r < 0.0 or retail_z60 <= -1.0) else "散戶籌碼常態中性")
+    )
+    p4_note = f"微台 {tmf_r:+.1f}% / 小台 {mtx_r:+.1f}%（相對 60 日 Z={retail_z60:+.2f}｜{p4_status}）"
 
     # --- Pillar 5: 現貨法人、月線位階與融資清洗 (-12 ~ +12) ---
     spot_f = float(row["spot_foreign_net_b"]) if pd.notna(row.get("spot_foreign_net_b")) else 0.0
@@ -757,6 +801,77 @@ def evaluate_market_stance(
     elif spot_f >= 100:
         bull_reasons.append(f"外資現貨大舉回補買超 {spot_f:+.1f} 億元，推升大盤動能")
     p5_note = f"外資現貨 {spot_f:+.1f} 億｜月線乖離 {bias_20:+.1f}%｜融資5日 {mg_5d:+.2f}%"
+
+    pillars = [
+        {"key": "p1", "name": "外資大台月週期水位 (Z20)＋動能＋三大結構", "score": p1, "max_abs": 21, "note": p1_note, "available": True},
+        {"key": "p2", "name": "外資選擇權買賣權（相對水位×動能×背離）", "score": p2, "max_abs": 24, "note": p2_note, "available": p2_avail},
+        {"key": "p3", "name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 12, "note": p3_note, "available": p3_avail},
+        {"key": "p4", "name": "散戶反指標（微台＋小台 Z60＋極端護欄）", "score": p4, "max_abs": 14, "note": p4_note, "available": True},
+        {"key": "p5", "name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 12, "note": p5_note, "available": True},
+    ]
+
+    return {
+        "p1": p1,
+        "p2": p2,
+        "p3": p3,
+        "p4": p4,
+        "p5": p5,
+        "pillars": pillars,
+        "bull_reasons": bull_reasons,
+        "bear_reasons": bear_reasons,
+        "options_diag": opt_diag,
+    }
+
+
+def evaluate_market_stance(
+    master_df: pd.DataFrame,
+    live_tx_quote: Mapping[str, Any] | None = None,
+    macro_bundle: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Synthesize all 6 official pillars into a single unambiguous Long vs Short verdict (-100 ~ +100):
+      1. 外資大台與三大法人相對水位 (Z60)＋動能 (-21 ~ +21)
+      2. 外資選擇權買賣權 CALL/PUT（相對水位×動能×口數金額背離） (-24 ~ +24)
+      3. 台指期十大交易人（特定法人近月） (-12 ~ +12)
+      4. 散戶反指標（微台＋小台 Z60＋極端保護） (-14 ~ +14)
+      5. 現貨法人、月線乖離與融資清洗 (-12 ~ +12)
+      6. 即時台指夜盤＋美股盤前 LIVE＋重磅總經數據 (-17 ~ +17)
+    Plus 20MA Market Regime Context (`regime_context`) for tactical execution discipline.
+    """
+    if master_df.empty:
+        return {
+            "score": 0.0,
+            "action": "觀望",
+            "verdict_title": "尚無資料",
+            "verdict_color": "#94A3B8",
+            "summary_plain": "請先同步官方資料。",
+            "pillars": [],
+            "bull_reasons": [],
+            "bear_reasons": [],
+            "options_diag": {"available": False, "headline": "", "severity": "neutral", "bullets": []},
+            "regime_context": {
+                "above_ma20": True,
+                "tx_ma20": 0.0,
+                "ref_price": 0.0,
+                "bias_20d_pct": 0.0,
+                "regime_label": "⏸️ 尚無資料",
+                "tactical_guardrail": "請先同步官方資料。",
+                "guardrail_tone": "neutral",
+            },
+        }
+
+    row = master_df.iloc[-1]
+    prev_row = master_df.iloc[-2] if len(master_df) >= 2 else None
+
+    official = _score_official_pillars(row, prev_row)
+    p1 = official["p1"]
+    p2 = official["p2"]
+    p3 = official["p3"]
+    p4 = official["p4"]
+    p5 = official["p5"]
+    opt_diag = official["options_diag"]
+    bull_reasons = list(official["bull_reasons"])
+    bear_reasons = list(official["bear_reasons"])
 
     # --- Pillar 6: 即時台指夜盤＋美股盤前 LIVE＋全球重磅總經數據（PCE/CPI/非農/FOMC） (-17 ~ +17) ---
     p6 = 0.0
@@ -860,13 +975,55 @@ def evaluate_market_stance(
         summary_plain = "期貨、選擇權買賣權與現貨資金全面偏空，外資空單架構完整且避險升溫，順勢以逢反彈做空為主，嚴禁逆勢抄底。"
 
     pillars = [
-        {"name": "外資大台相對水位 (Z60)＋動能＋三大法人結構", "score": p1, "max_abs": 21, "note": p1_note},
-        {"name": "外資選擇權買賣權（CALL/PUT 口數×金額）", "score": p2, "max_abs": 24, "note": p2_note},
-        {"name": "台指期十大交易人（特定法人）", "score": p3, "max_abs": 12, "note": p3_note},
-        {"name": "散戶反指標（微台＋小台多空比）", "score": p4, "max_abs": 14, "note": p4_note},
-        {"name": "外資現貨、月線與融資清洗", "score": p5, "max_abs": 12, "note": p5_note},
+        {"name": p["name"], "score": p["score"], "max_abs": p["max_abs"], "note": p["note"]}
+        for p in official["pillars"]
+    ] + [
         {"name": "即時台指夜盤＋美股 LIVE＋重磅總經數據", "score": p6, "max_abs": 17, "note": p6_note},
     ]
+
+    # --- 20MA Market Regime Context & Tactical Guardrail (Phase 6 Step 3) ---
+    live_act = live_tx_quote.get("active") if (live_tx_quote and live_tx_quote.get("ok")) else None
+    ref_px = (
+        float(live_act["last"])
+        if (live_act and live_act.get("last") is not None)
+        else float(row.get("all_close") if pd.notna(row.get("all_close")) else row["front_close"])
+    )
+    if pd.notna(row.get("tx_ma20")):
+        tx_ma20_val = float(row["tx_ma20"])
+    else:
+        close_col = "all_close" if "all_close" in master_df.columns else "front_close"
+        tx_ma20_val = float(master_df[close_col].astype(float).tail(20).mean())
+    tx_bias_20_pct = round(((ref_px - tx_ma20_val) / tx_ma20_val) * 100.0, 2) if tx_ma20_val > 0 else 0.0
+    above_ma20 = bool(ref_px >= tx_ma20_val)
+    regime_label = "📈 多頭結構（站上月線）" if above_ma20 else "📉 空頭結構（跌破月線）"
+
+    is_bull_action = action in ("適合做多", "偏多操作")
+    is_bear_action = action in ("適合做空", "偏空操作")
+    if above_ma20 and is_bull_action:
+        tactical_guardrail = "順勢主升共振：歷史回測顯示多頭段偏多訊號 3D～5D 勝率與期望值最佳，拉回守支撐可積極偏多。"
+        guardrail_tone = "bull"
+    elif above_ma20 and is_bear_action:
+        tactical_guardrail = "高檔過熱警戒：偏空訊號於月線之上僅適合 1D 短線避險或減碼多單，不宜重倉抱長空。"
+        guardrail_tone = "warn"
+    elif (not above_ma20) and is_bear_action:
+        tactical_guardrail = "⚠️ 月線下方防追空警戒：歷史回測顯示跌破月線後急跌追空極易遭空頭暴力反彈軋臉，嚴禁殺低追空，僅待反彈逼近 R1／月線再伺機偏空！"
+        guardrail_tone = "danger"
+    elif (not above_ma20) and is_bull_action:
+        tactical_guardrail = "跌深籌碼轉強：留意反彈契機，進場務必以 S1 為防守並分批應對震盪。"
+        guardrail_tone = "caution"
+    else:
+        tactical_guardrail = "多空拉鋸區間：等待有效站穩 R1 或帶量跌破 S1 再順勢跟進。"
+        guardrail_tone = "neutral"
+
+    regime_context = {
+        "above_ma20": above_ma20,
+        "tx_ma20": round(tx_ma20_val, 1),
+        "ref_price": round(ref_px, 1),
+        "bias_20d_pct": tx_bias_20_pct,
+        "regime_label": regime_label,
+        "tactical_guardrail": tactical_guardrail,
+        "guardrail_tone": guardrail_tone,
+    }
 
     return {
         "score": total_score,
@@ -879,6 +1036,7 @@ def evaluate_market_stance(
         "bear_reasons": bear_reasons[:6],
         "options_diag": opt_diag,
         "macro_calendar": macro_cal,
+        "regime_context": regime_context,
     }
 
 
@@ -889,38 +1047,41 @@ def evaluate_market_stance(
 def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any]:
     """
     Evaluate historical P1~P5 official-chip stance scores day-by-day strictly using data
-    available up to day `t` (zero look-ahead bias), dynamically normalized to -100 ~ +100
-    across available pillars on day `t`.
+    available up to day `t` (zero look-ahead bias), sharing the exact `_score_official_pillars()`
+    engine as real-time `evaluate_market_stance()`, dynamically normalized to -100 ~ +100.
 
     Computes:
       1. 1D / 3D / 5D win rate, avg market pts, avg win pts, avg loss pts,
-         Payoff Ratio (Avg Win / |Avg Loss|), Profit Factor (Gross Profit / |Gross Loss|),
-         and Expectancy (pts/trade) for Bullish (>= +12) and Bearish (<= -12) signals.
-      2. Market Environment Regime Split: Above TX 20MA (Bull regime) vs Below TX 20MA (Bear regime).
-      3. Theoretical 1D Strategy Cumulative Points curve (+1 if >=+12, -1 if <=-12, 0 otherwise)
-         vs TX Buy & Hold cumulative points curve (pre-slippage / pre-tax signal validity check).
+         Payoff Ratio, Profit Factor, and Expectancy for Bullish (>=+12) / Bearish (<=-12).
+      2. Market Environment Regime Split: Above TX 20MA (Bull) vs Below TX 20MA (Bear).
+      3. Fine-Grained Score Bucket Table (>=+20, +12~+20, -12~+12, -25~-12, <=-25).
+      4. Strict In-Sample (IS, first 60%) vs Out-of-Sample Blind Test (OOS, last 40%) split.
+      5. Five-Pillar 250-Day Distribution Health Table (mean, median, std, P10, P90).
+      6. Theoretical 1D Strategy Cumulative Points curve vs TX Buy & Hold curve.
     """
     if master_df.empty or len(master_df) < 15:
         return {"available": False}
 
     df = master_df.sort_values("trade_date", ascending=True).reset_index(drop=True)
-    # Strictly causal TX 20-day moving average for Bull/Bear market regime split
-    tx_ma20 = df["front_close"].astype(float).rolling(window=20, min_periods=10).mean()
+    # Strictly causal TX 20-day moving average (matches build_master_cockpit_frame)
+    close_col = "all_close" if "all_close" in df.columns else "front_close"
+    if "tx_ma20" in df.columns and df["tx_ma20"].notna().sum() >= 10:
+        tx_ma20 = df["tx_ma20"].astype(float)
+    else:
+        tx_ma20 = df[close_col].astype(float).rolling(window=20, min_periods=10).mean()
 
     rows: list[dict[str, Any]] = []
     warmup = min(10, max(5, len(df) // 6))
     for i in range(warmup, len(df)):
-        # evaluate_market_stance only inspects iloc[-1] and iloc[-2]; all features in df are strictly causal
-        sub = df.iloc[max(0, i - 1) : i + 1]
-        st_res = evaluate_market_stance(sub, live_tx_quote=None, macro_bundle=None)
-        p1_to_p5 = st_res["pillars"][:5]
+        curr_row = df.iloc[i]
+        prev_row = df.iloc[i - 1] if i >= 1 else None
+        official = _score_official_pillars(curr_row, prev_row)
 
-        # Dynamically normalize by available pillar max_abs (handles historical dates before large_traders/options)
+        # Dynamically normalize by available pillar max_abs (handles dates before options/large_traders)
         raw_p1_p5 = 0.0
         avail_max = 0.0
-        for p in p1_to_p5:
-            note = str(p.get("note") or "")
-            if "尚未載入" in note:
+        for p in official["pillars"]:
+            if not p.get("available", True):
                 continue
             raw_p1_p5 += float(p["score"])
             avail_max += float(p["max_abs"])
@@ -928,16 +1089,22 @@ def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any
             avail_max = 83.0
         hist_score = round(float(np.clip(raw_p1_p5 / avail_max * 100.0, -100.0, 100.0)), 1)
 
-        close_px = float(df.loc[i, "front_close"])
-        ma20_px = float(tx_ma20.iloc[i]) if pd.notna(tx_ma20.iloc[i]) else close_px
-        regime = "bull_regime" if close_px >= ma20_px else "bear_regime"
+        close_px = float(curr_row["front_close"])
+        all_px = float(curr_row[close_col]) if pd.notna(curr_row[close_col]) else close_px
+        ma20_px = float(tx_ma20.iloc[i]) if pd.notna(tx_ma20.iloc[i]) else all_px
+        regime = "bull_regime" if all_px >= ma20_px else "bear_regime"
 
         rows.append(
             {
-                "trade_date": str(df.loc[i, "trade_date"]),
+                "trade_date": str(curr_row["trade_date"]),
                 "front_close": close_px,
                 "tx_ma20": round(ma20_px, 1),
                 "regime": regime,
+                "p1": float(official["p1"]),
+                "p2": float(official["p2"]),
+                "p3": float(official["p3"]),
+                "p4": float(official["p4"]),
+                "p5": float(official["p5"]),
                 "hist_score": hist_score,
             }
         )
@@ -1072,6 +1239,104 @@ def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any
         },
     }
 
+    # Phase 6 Step 4.1: Fine-Grained Score Buckets Table
+    total_n = max(1, len(hist_df))
+    bucket_specs = [
+        ("ge_20", "🔥 強多共振 (>= +20)", "bull", hist_df["hist_score"] >= 20.0),
+        ("12_to_20", "📈 溫和偏多 (+12 ~ +20)", "bull", (hist_df["hist_score"] >= 12.0) & (hist_df["hist_score"] < 20.0)),
+        ("neutral", "⏸️ 區間觀望 (-12 ~ +12)", "neutral", (hist_df["hist_score"] > -12.0) & (hist_df["hist_score"] < 12.0)),
+        ("neg25_to_neg12", "📉 溫和偏空 (-25 ~ -12)", "bear", (hist_df["hist_score"] <= -12.0) & (hist_df["hist_score"] > -25.0)),
+        ("le_neg25", "🔻 強空極端 (<= -25)", "bear", hist_df["hist_score"] <= -25.0),
+    ]
+    score_buckets: list[dict[str, Any]] = []
+    for b_key, b_label, b_side, b_mask in bucket_specs:
+        b_sub = hist_df[b_mask]
+        b_stat = _summarize(b_sub, b_side)
+        score_buckets.append(
+            {
+                "key": b_key,
+                "label": b_label,
+                "side": b_side,
+                "pct_days": round(len(b_sub) / total_n * 100.0, 1),
+                **b_stat,
+            }
+        )
+
+    # Phase 6 Step 4.2: Strict In-Sample (IS, first 60%) vs Out-of-Sample Blind Test (OOS, last 40%)
+    split_idx = max(1, int(len(hist_df) * 0.6))
+    is_df = hist_df.iloc[:split_idx]
+    oos_df = hist_df.iloc[split_idx:]
+
+    def _summarize_period(sub_p: pd.DataFrame, p_label: str) -> dict[str, Any]:
+        if sub_p.empty:
+            return {"label": p_label, "total_days": 0}
+        act_p = sub_p[(sub_p["position"] != 0) & sub_p["ret_1d_pts"].notna()]
+        act_p_dm = _calc_dir_metrics(act_p["strat_1d_pts"].astype(float))
+        return {
+            "label": p_label,
+            "start_date": str(sub_p["trade_date"].iloc[0]),
+            "end_date": str(sub_p["trade_date"].iloc[-1]),
+            "total_days": int(len(sub_p)),
+            "score_mean": round(float(sub_p["hist_score"].mean()), 2),
+            "score_median": round(float(sub_p["hist_score"].median()), 2),
+            "score_std": round(float(sub_p["hist_score"].std(ddof=0)), 2),
+            "bullish": _summarize(sub_p[sub_p["hist_score"] >= 12.0], "bull"),
+            "neutral": _summarize(sub_p[(sub_p["hist_score"] > -12.0) & (sub_p["hist_score"] < 12.0)], "neutral"),
+            "bearish": _summarize(sub_p[sub_p["hist_score"] <= -12.0], "bear"),
+            "extreme_bear": _summarize(sub_p[sub_p["hist_score"] <= -25.0], "bear"),
+            "strategy_1d": {
+                **act_p_dm,
+                "cum_strategy_pts": round(float(sub_p["strat_1d_pts"].sum()), 1),
+                "cum_buy_hold_pts": round(float(sub_p["bh_1d_pts"].sum()), 1),
+            },
+        }
+
+    is_oos_split = {
+        "is": _summarize_period(is_df, "樣本內 IS（前 60% 基準觀察）"),
+        "oos": _summarize_period(oos_df, "樣本外 OOS（後 40% 嚴格盲測）"),
+    }
+
+    # Phase 6 Step 4.3: Five-Pillar Distribution Health Table
+    pillar_specs = [
+        ("p1", "P1 外資大台月週期水位 (Z20+動能+三大)", 21),
+        ("p2", "P2 外資選擇權買賣權 (Z60+動能+背離)", 24),
+        ("p3", "P3 台指期十大特定法人", 12),
+        ("p4", "P4 散戶反指標 (Z60+極端護欄)", 14),
+        ("p5", "P5 現貨法人、月線與融資清洗", 12),
+        ("hist_score", "總分 hist_score（P1~P5 歸一化）", 100),
+    ]
+    pillar_health: list[dict[str, Any]] = []
+    for col_k, col_lbl, max_a in pillar_specs:
+        s_vals = hist_df[col_k].dropna().astype(float)
+        if s_vals.empty:
+            continue
+        mean_v = round(float(s_vals.mean()), 2)
+        med_v = round(float(s_vals.median()), 2)
+        std_v = round(float(s_vals.std(ddof=0)), 2)
+        p10_v = round(float(np.percentile(s_vals, 10)), 2)
+        p90_v = round(float(np.percentile(s_vals, 90)), 2)
+        thresh_ok = 6.0 if col_k == "hist_score" else max_a * 0.22
+        thresh_warn = 12.0 if col_k == "hist_score" else max_a * 0.35
+        if abs(med_v) <= thresh_ok and abs(mean_v) <= thresh_ok:
+            status_lbl = "🟢 結構均衡"
+        elif abs(med_v) <= thresh_warn and abs(mean_v) <= thresh_warn:
+            status_lbl = "🟡 輕微偏斜"
+        else:
+            status_lbl = "🔴 顯著偏移"
+        pillar_health.append(
+            {
+                "key": col_k,
+                "name": col_lbl,
+                "max_abs": max_a,
+                "mean": mean_v,
+                "median": med_v,
+                "std": std_v,
+                "p10": p10_v,
+                "p90": p90_v,
+                "status": status_lbl,
+            }
+        )
+
     return {
         "available": True,
         "total_days": int(len(hist_df)),
@@ -1082,6 +1347,9 @@ def compute_historical_stance_backtest(master_df: pd.DataFrame) -> dict[str, Any
         "neutral": neut_stats,
         "strategy_summary": strategy_summary,
         "regime_split": regime_split,
+        "score_buckets": score_buckets,
+        "is_oos_split": is_oos_split,
+        "pillar_health": pillar_health,
         "history_df": hist_df,
     }
 
@@ -1620,30 +1888,81 @@ def build_master_cockpit_frame(
         ):
             master[col] = np.nan
 
-    master = master.sort_values("trade_date", ascending=True).reset_index(drop=True)
+    master = master.sort_values("trade_date", ascending=True).reset_index(drop=True).copy()
     if "foreign_oi_3d_chg" not in master.columns:
         master["foreign_oi_3d_chg"] = master["net_oi"] - master["net_oi"].shift(3)
     if "foreign_oi_5d_chg" not in master.columns:
         master["foreign_oi_5d_chg"] = master["net_oi"] - master["net_oi"].shift(5)
 
-    # 60-day rolling Z-Score of Foreign TX Net OI (min_periods=10, zero-division safe)
-    roll_mean_60 = master["net_oi"].astype(float).rolling(window=60, min_periods=10).mean()
-    roll_std_60 = master["net_oi"].astype(float).rolling(window=60, min_periods=10).std(ddof=0)
-    master["foreign_oi_z60"] = np.where(
-        roll_std_60 > 1e-6,
-        (master["net_oi"].astype(float) - roll_mean_60) / roll_std_60,
-        np.where(roll_mean_60.notna(), 0.0, np.nan),
+    # Strictly causal rolling Z-Scores & relative baseline features (Phase 6 Step 2, zero look-ahead)
+    derived_cols: dict[str, Any] = {}
+    derived_cols["foreign_oi_z60"] = _rolling_zscore(master["net_oi"], window=60, min_periods=10)
+    derived_cols["foreign_oi_z20"] = _rolling_zscore(master["net_oi"], window=20, min_periods=10)
+
+    if "tx_inst_total_net_oi" in master.columns:
+        derived_cols["inst_total_z60"] = _rolling_zscore(master["tx_inst_total_net_oi"], window=60, min_periods=15)
+        derived_cols["tx_inst_total_3d_chg"] = master["tx_inst_total_net_oi"] - master["tx_inst_total_net_oi"].shift(3)
+        derived_cols["tx_inst_total_5d_chg"] = master["tx_inst_total_net_oi"] - master["tx_inst_total_net_oi"].shift(5)
+    else:
+        derived_cols["inst_total_z60"] = np.nan
+        derived_cols["tx_inst_total_3d_chg"] = np.nan
+        derived_cols["tx_inst_total_5d_chg"] = np.nan
+
+    if "opt_net_bull_val_b" in master.columns:
+        derived_cols["opt_bull_val_z60"] = _rolling_zscore(master["opt_net_bull_val_b"], window=60, min_periods=15)
+    else:
+        derived_cols["opt_bull_val_z60"] = np.nan
+    if "call_net_val_chg_b" in master.columns and "put_net_val_chg_b" in master.columns:
+        derived_cols["opt_bull_val_chg_b"] = (
+            master["call_net_val_chg_b"].fillna(0.0) - master["put_net_val_chg_b"].fillna(0.0)
+        ).round(2)
+    else:
+        derived_cols["opt_bull_val_chg_b"] = np.nan
+
+    # Retail combined counter-indicator & causal 60d rolling Z-Score
+    tmf_s = (
+        master["tmf_retail_ratio_pct"].astype(float)
+        if "tmf_retail_ratio_pct" in master.columns
+        else pd.Series(np.nan, index=master.index)
+    )
+    mtx_s = (
+        master["mtx_retail_ratio_pct"].astype(float)
+        if "mtx_retail_ratio_pct" in master.columns
+        else pd.Series(np.nan, index=master.index)
+    )
+    both_na = tmf_s.isna() & mtx_s.isna()
+    combo_retail_s = pd.Series(
+        np.where(
+            both_na,
+            np.nan,
+            tmf_s.fillna(mtx_s).fillna(0.0) * 0.65 + mtx_s.fillna(tmf_s).fillna(0.0) * 0.35,
+        ),
+        index=master.index,
     ).round(2)
+    derived_cols["combo_retail_pct"] = combo_retail_s
+    derived_cols["retail_z60"] = _rolling_zscore(combo_retail_s, window=60, min_periods=15)
+
+    # Causal TX Full 20-day Moving Average & regime flag (used for both scoring context & tactical guardrail)
+    tx_close_s = master["all_close"].astype(float)
+    tx_ma20_s = tx_close_s.rolling(window=20, min_periods=10).mean().round(2)
+    derived_cols["tx_ma20"] = tx_ma20_s
+    derived_cols["tx_bias_20d_pct"] = np.where(
+        tx_ma20_s > 0,
+        (tx_close_s - tx_ma20_s) / tx_ma20_s * 100.0,
+        np.nan,
+    ).round(2)
+    derived_cols["above_tx_ma20"] = tx_close_s >= tx_ma20_s.fillna(tx_close_s)
 
     # Foreign total TX-equivalent Net OI = TX + MTX/4 + TMF/20
     mtx_f = master["mtx_foreign_net_oi"].fillna(0.0).astype(float) if "mtx_foreign_net_oi" in master.columns else 0.0
     tmf_f = master["tmf_foreign_net_oi"].fillna(0.0).astype(float) if "tmf_foreign_net_oi" in master.columns else 0.0
-    master["foreign_tx_equiv_oi"] = (master["net_oi"].astype(float) + mtx_f / 4.0 + tmf_f / 20.0).round(0).astype(int)
+    derived_cols["foreign_tx_equiv_oi"] = (master["net_oi"].astype(float) + mtx_f / 4.0 + tmf_f / 20.0).round(0).astype(int)
 
     # Front vs Next contract rollover spread & automatic monthly settlement/rollover day flag
-    master["roll_spread_pts"] = (master["next_close"].astype(float) - master["front_close"].astype(float)).round(1)
-    master["is_rollover_day"] = (
+    derived_cols["roll_spread_pts"] = (master["next_close"].astype(float) - master["front_close"].astype(float)).round(1)
+    derived_cols["is_rollover_day"] = (
         master["front_month"].shift(-1).notna() & (master["front_month"] != master["front_month"].shift(-1))
     )
 
+    master = pd.concat([master, pd.DataFrame(derived_cols, index=master.index)], axis=1)
     return master
