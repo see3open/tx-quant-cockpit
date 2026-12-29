@@ -1693,6 +1693,7 @@ def sync_market_data(
         "inst_spot_rows": 0,
         "margin_rows": 0,
         "taifex_source": "TAIFEX OpenAPI v1",
+        "pending_today_notice": "",
         "errors": [],
     }
 
@@ -1793,20 +1794,162 @@ def sync_market_data(
     except Exception as exc:  # noqa: BLE001
         stats["errors"].append(f"TAIFEX OpenAPI opt_oi_walls: {exc}")
 
-    # --- Step 3: Smart Historical Gap Backfill (ONLY when true trading-day gaps exist) ---
+    # --- Step 2.5: Today's Early-Bird 3-Tier Waterfall (15:15~19:00 before OpenAPI v1 publishes) ---
+    now_tw = datetime.now(tz=TZ_TAIPEI)
     openapi_latest = max(openapi_dates) if openapi_dates else ""
     twse_all_days = sorted(
         d for d in get_existing_dates("twse_spot_daily", db_path=db_path) if start_iso <= d <= end_iso
     )
-    # Only expect historical dates up to the latest published TAIFEX trading day (or end_iso if OpenAPI failed)
+    twse_latest = twse_all_days[-1] if twse_all_days else ""
+    legacy_blocked = False
+    is_after_1515 = (now_tw.hour > 15) or (now_tw.hour == 15 and now_tw.minute >= 15)
+    should_probe_today = bool(
+        twse_latest
+        and (not openapi_latest or twse_latest > openapi_latest)
+        and (twse_latest < now_tw.date().isoformat() or is_after_1515)
+    )
+    today_early_fetched = False
+
+    if should_probe_today:
+        today_td = twse_latest
+        today_dt = date.fromisoformat(today_td)
+        has_inst_fut = today_td in get_existing_dates("taifex_inst_fut", db_path=db_path)
+        has_inst_opt = today_td in get_existing_dates("taifex_inst_opt", db_path=db_path)
+        has_lt = today_td in get_existing_dates("taifex_large_traders", db_path=db_path)
+        has_fut_daily = today_td in get_existing_dates(
+            "taifex_fut_daily", where_clause="all_open IS NOT NULL", db_path=db_path
+        )
+        has_walls = today_td in get_existing_dates("taifex_opt_oi_walls", db_path=db_path)
+
+        if not (has_inst_fut and has_inst_opt and has_lt and has_fut_daily and has_walls):
+            _log(f"[當日搶鮮] 證交所最新收盤日 {today_td} 領先 OpenAPI ({openapi_latest or '無'})，啟動三層搶鮮瀑布...")
+            got_from_web = False
+            got_from_finmind = False
+
+            # Tier 1 (15:15+ fastest): TAIFEX official web CSV for single day; fail-fast on first Cloudflare 403
+            if not legacy_blocked:
+                try:
+                    if not has_inst_fut:
+                        rows = [r for r in fetch_taifex_inst_fut(today_dt, today_dt, session=sess, sleep_sec=0.0) if r["trade_date"] == today_td]
+                        if rows:
+                            w = upsert_taifex_inst_fut(rows, db_path=db_path)
+                            stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + w
+                            has_inst_fut = True
+                            got_from_web = True
+                            _log(f"[當日搶鮮・主站] 三大法人期貨寫入 {w} 筆（{today_td}）")
+                    if not has_inst_opt:
+                        rows = [r for r in fetch_taifex_inst_opt(today_dt, today_dt, session=sess, sleep_sec=0.0) if r["trade_date"] == today_td]
+                        if rows:
+                            w = upsert_taifex_inst_opt(rows, db_path=db_path)
+                            stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + w
+                            has_inst_opt = True
+                            got_from_web = True
+                            _log(f"[當日搶鮮・主站] 三大法人選擇權寫入 {w} 筆（{today_td}）")
+                    if not has_lt:
+                        rows = [r for r in fetch_taifex_large_traders(today_dt, today_dt, session=sess, sleep_sec=0.0) if r["trade_date"] == today_td]
+                        if rows:
+                            w = upsert_taifex_large_traders(rows, db_path=db_path)
+                            stats["large_traders_rows"] = int(stats["large_traders_rows"]) + w
+                            has_lt = True
+                            got_from_web = True
+                            _log(f"[當日搶鮮・主站] 十大交易人寫入 {w} 筆（{today_td}）")
+                    if not has_fut_daily:
+                        c_rows, d_rows = fetch_taifex_daily_futures(today_dt, today_dt, session=sess, sleep_sec=0.0)
+                        c_rows = [r for r in c_rows if r["trade_date"] == today_td]
+                        d_rows = [r for r in d_rows if r["trade_date"] == today_td]
+                        if c_rows:
+                            upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+                        if d_rows:
+                            w = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                            stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + w
+                            has_fut_daily = True
+                            got_from_web = True
+                            _log(f"[當日搶鮮・主站] 期貨日行情寫入 {w} 筆（{today_td}）")
+                    if not has_walls:
+                        w_rows = [r for r in fetch_taifex_txo_oi_walls(today_td, session=sess) if r["trade_date"] == today_td]
+                        if w_rows:
+                            w = upsert_taifex_opt_oi_walls(w_rows, db_path=db_path)
+                            stats["opt_oi_walls_rows"] = int(stats["opt_oi_walls_rows"]) + w
+                            has_walls = True
+                            got_from_web = True
+                            _log(f"[當日搶鮮・主站] 選擇權未平倉牆寫入 {w} 個履約價（{today_td}）")
+                except TaifexLegacyBlockedError:
+                    legacy_blocked = True
+                    _log("[當日搶鮮・主站] 偵測 Cloudflare 驗證，立即優雅轉進第 2 層 FinMind 備援...")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[當日搶鮮・主站] 單日嘗試略過：{exc}")
+
+            # Tier 2 (16:30~18:00+ zero-Cloudflare): FinMind single-day probe for any remaining missing tables
+            if not has_inst_fut:
+                try:
+                    fm_rows = [r for r in fetch_finmind_inst_fut(today_dt, today_dt, session=sess, sleep_sec=0.35) if r["trade_date"] == today_td]
+                    if fm_rows:
+                        w = upsert_taifex_inst_fut(fm_rows, db_path=db_path)
+                        stats["inst_fut_rows"] = int(stats["inst_fut_rows"]) + w
+                        has_inst_fut = True
+                        got_from_finmind = True
+                        _log(f"[當日搶鮮・FinMind] 三大法人期貨寫入 {w} 筆（{today_td}）")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[當日搶鮮・FinMind] 三大法人期貨尚未更新或略過：{exc}")
+
+            if not has_inst_opt:
+                try:
+                    fm_rows = [r for r in fetch_finmind_inst_opt(today_dt, today_dt, session=sess) if r["trade_date"] == today_td]
+                    if fm_rows:
+                        w = upsert_taifex_inst_opt(fm_rows, db_path=db_path)
+                        stats["inst_opt_rows"] = int(stats["inst_opt_rows"]) + w
+                        has_inst_opt = True
+                        got_from_finmind = True
+                        _log(f"[當日搶鮮・FinMind] 三大法人選擇權寫入 {w} 筆（{today_td}）")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[當日搶鮮・FinMind] 三大法人選擇權尚未更新或略過：{exc}")
+
+            if not has_fut_daily:
+                try:
+                    c_rows, d_rows = fetch_finmind_daily_futures(today_dt, today_dt, session=sess, sleep_sec=0.35)
+                    c_rows = [r for r in c_rows if r["trade_date"] == today_td]
+                    d_rows = [r for r in d_rows if r["trade_date"] == today_td]
+                    if c_rows:
+                        upsert_taifex_fut_contracts(c_rows, db_path=db_path)
+                    if d_rows:
+                        w = upsert_taifex_fut_daily(d_rows, db_path=db_path)
+                        stats["fut_daily_rows"] = int(stats["fut_daily_rows"]) + w
+                        has_fut_daily = True
+                        got_from_finmind = True
+                        _log(f"[當日搶鮮・FinMind] 期貨日行情寫入 {w} 筆（{today_td}）")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[當日搶鮮・FinMind] 期貨日行情尚未更新或略過：{exc}")
+
+            if not has_walls:
+                try:
+                    w_rows = [r for r in fetch_finmind_txo_oi_walls(today_td, session=sess) if r["trade_date"] == today_td]
+                    if w_rows:
+                        w = upsert_taifex_opt_oi_walls(w_rows, db_path=db_path)
+                        stats["opt_oi_walls_rows"] = int(stats["opt_oi_walls_rows"]) + w
+                        has_walls = True
+                        got_from_finmind = True
+                        _log(f"[當日搶鮮・FinMind] 選擇權未平倉牆寫入 {w} 個履約價（{today_td}）")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"[當日搶鮮・FinMind] 選擇權未平倉牆尚未更新或略過：{exc}")
+
+            if got_from_web and got_from_finmind:
+                stats["taifex_source"] = "TAIFEX 主站搶鮮 + FinMind + OpenAPI v1"
+                today_early_fetched = True
+            elif got_from_web:
+                stats["taifex_source"] = "TAIFEX 主站當日搶鮮 + OpenAPI v1"
+                today_early_fetched = True
+            elif got_from_finmind:
+                stats["taifex_source"] = "TAIFEX OpenAPI v1 + FinMind 當日搶鮮"
+                today_early_fetched = True
+
+    # --- Step 3: Smart Historical Gap Backfill (ONLY when true trading-day gaps exist) ---
+    # Keep historical gap window anchored to openapi_latest so Step 3 does not re-probe today_td redundantly
     expected_upper = min(end_iso, openapi_latest) if openapi_latest else end_iso
     expected_days = [d for d in twse_all_days if d <= expected_upper]
     if len(expected_days) > target_trading_days:
         expected_window = expected_days[-target_trading_days:]
     else:
         expected_window = expected_days
-
-    legacy_blocked = False
 
     def _compute_missing_chunks(
         existing_set: set[str],
@@ -1964,8 +2107,9 @@ def sync_market_data(
 
     # --- Step 5: TWSE BFI82U (institutional spot) with adaptive throttling for large backfills ---
     existing_bfi_dates = get_existing_dates("twse_inst_spot", db_path=db_path)
+    bfi_target_days = sorted(set(trading_days) | ({twse_latest} if twse_latest else set()))
     missing_bfi = [
-        d for d in trading_days if (d not in existing_bfi_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
+        d for d in bfi_target_days if (d not in existing_bfi_dates) or (refresh_cutoff_iso and d >= refresh_cutoff_iso)
     ]
     if missing_bfi:
         bfi_sleep = 0.78 if len(missing_bfi) > 20 else 0.55
@@ -2012,6 +2156,30 @@ def sync_market_data(
         raise RuntimeError(f"TAIFEX OpenAPI 與備援來源皆無法取得任何資料：{err_summary}")
 
     latest_synced = max(trading_days) if trading_days else ""
+    latest_fut_daily = max(get_existing_dates("taifex_fut_daily", db_path=db_path), default="")
+    latest_lt = max(get_existing_dates("taifex_large_traders", db_path=db_path), default="")
+
+    if twse_latest and (not latest_synced or twse_latest > latest_synced):
+        fut_partial = "（期貨日行情已先行入庫，三大法人待補）" if latest_fut_daily == twse_latest else ""
+        if twse_latest == now_tw.date().isoformat() and not is_after_1515:
+            stats["pending_today_notice"] = (
+                f"ℹ️ 證交所大盤已收盤 ({twse_latest})，期交所盤後籌碼約 15:15 後陸續發布，請稍後再同步。"
+            )
+        elif legacy_blocked:
+            stats["pending_today_notice"] = (
+                f"ℹ️ 證交所大盤已收盤 ({twse_latest})，但雲端抓取期交所主站受 Cloudflare 限制{fut_partial}；"
+                "FinMind 約 18:00、期交所 OpenAPI 約 19:00 更新當日籌碼，屆時請再同步。"
+            )
+        else:
+            stats["pending_today_notice"] = (
+                f"ℹ️ 證交所大盤已收盤 ({twse_latest})，期交所主站與 FinMind 尚未發布當日三大法人籌碼{fut_partial}；"
+                "FinMind 約 18:00、期交所 OpenAPI 約 19:00 更新，屆時請再同步。"
+            )
+    elif twse_latest and latest_synced == twse_latest and today_early_fetched and latest_lt < twse_latest:
+        stats["pending_today_notice"] = (
+            f"ℹ️ 已搶鮮同步 {twse_latest} 當日期貨與選擇權三大法人籌碼（十大交易人待 19:00 期交所 OpenAPI、融資餘額待 21:00 證交所更新後自動補齊）。"
+        )
+
     set_sync_meta("last_sync", latest_synced, db_path=db_path)
     stats["trading_days_count"] = len(trading_days)
     stats["latest_trade_date"] = latest_synced
@@ -2019,4 +2187,6 @@ def sync_market_data(
         f"[完成] 資料庫同步完成（來源：{stats['taifex_source']}），"
         f"涵蓋 {len(trading_days)} 個交易日（最新：{latest_synced}）。"
     )
+    if stats["pending_today_notice"]:
+        _log(str(stats["pending_today_notice"]))
     return stats

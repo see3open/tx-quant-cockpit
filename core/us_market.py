@@ -702,6 +702,16 @@ def _fetch_macro_daily_quote(sym: str, label: str, kind: str) -> dict[str, Any]:
         chg_pct = ((chg / prev_f) * 100.0) if (chg is not None and prev_f) else None
         market_ts = meta.get("regularMarketTime")
 
+        # Phase 7: For bond yields (e.g. ^TNX), compute 1D & 5D bps pulses directly from existing 5d bars
+        chg_bps = None
+        chg_5d_bps = None
+        if kind == "rate" and price_f is not None:
+            if prev_f is not None:
+                chg_bps = round((price_f - prev_f) * 100.0, 1)
+            first_valid_close = float(valid_pairs[0][1]) if valid_pairs else prev_f
+            if first_valid_close is not None:
+                chg_5d_bps = round((price_f - first_valid_close) * 100.0, 1)
+
         return {
             "symbol": sym,
             "label": label,
@@ -712,6 +722,8 @@ def _fetch_macro_daily_quote(sym: str, label: str, kind: str) -> dict[str, Any]:
             "reg_price": round(price_f, 2) if price_f is not None else None,
             "change": round(chg, 2) if chg is not None else None,
             "change_pct": round(chg_pct, 2) if chg_pct is not None else None,
+            "chg_bps": chg_bps,
+            "chg_5d_bps": chg_5d_bps,
             "as_of": _fmt_tw_time(market_ts),
             "ok": price_f is not None,
         }
@@ -726,6 +738,8 @@ def _fetch_macro_daily_quote(sym: str, label: str, kind: str) -> dict[str, Any]:
             "reg_price": None,
             "change": None,
             "change_pct": None,
+            "chg_bps": None,
+            "chg_5d_bps": None,
             "as_of": "",
             "ok": False,
             "error": str(exc),
@@ -839,6 +853,73 @@ def fetch_live_macro_bundle(news_query: str | None = None) -> dict[str, Any]:
     else:
         sentiment = f"🟡 美股半導體／AI 溫和震盪（7 檔均值 {avg_tech_pct:+.2f}%）"
 
+    # Phase 7: 10Y Treasury Yield (^TNX) bps Rate Pulse Alarm × VIX Cross-Check (independent macro alert)
+    macro_by_sym = {q["symbol"]: q for q in macro_quotes if q.get("ok")}
+    tnx_q = macro_by_sym.get("^TNX")
+    vix_q = macro_by_sym.get("^VIX")
+    if tnx_q and tnx_q.get("price") is not None:
+        tnx_px = float(tnx_q["price"])
+        chg_bps = float(tnx_q.get("chg_bps") or 0.0)
+        chg_5d_bps = float(tnx_q.get("chg_5d_bps") or 0.0)
+        vix_px = float(vix_q["price"]) if (vix_q and vix_q.get("price") is not None) else 0.0
+        vix_chg_pct = float(vix_q["change_pct"]) if (vix_q and vix_q.get("change_pct") is not None) else 0.0
+
+        if chg_bps >= 8.0 or chg_5d_bps >= 20.0:
+            rp_level = "danger"
+            rp_badge = "🚨 利率脈衝急升"
+            rp_msg = (
+                f"🚨 10Y 美債利率脈衝急升（單日 {chg_bps:+.1f} bps / 5日 {chg_5d_bps:+.1f} bps，水位 {tnx_px:.2f}%），"
+                "壓抑科技股估值與外資買盤！"
+            )
+        elif chg_bps <= -8.0 and (vix_chg_pct >= 5.0 or vix_px >= 22.0):
+            rp_level = "warning"
+            rp_badge = "⚠️ 股債避險分化"
+            rp_msg = (
+                f"⚠️ 股債避險分化：10Y 美債急跌（{chg_bps:+.1f} bps）但 VIX 同步走高（{vix_px:.1f}），"
+                "屬避險資金逃難，切勿誤當降息利多！"
+            )
+        elif chg_bps <= -8.0:
+            rp_level = "bullish"
+            rp_badge = "🟢 殖利率急回喘息"
+            rp_msg = f"🟢 10Y 美債殖利率回落（{chg_bps:+.1f} bps）且 VIX 平穩，利於科技股估值喘息反彈。"
+        elif tnx_px >= 4.8:
+            rp_level = "neutral"
+            rp_badge = "🟡 美債高檔震盪"
+            rp_msg = (
+                f"🟡 10Y 美債高檔震盪（{tnx_px:.2f}%，日 {chg_bps:+.1f} bps / 5日 {chg_5d_bps:+.1f} bps），"
+                "估值天花板偏緊但暫無單日急殺脈衝。"
+            )
+        else:
+            rp_level = "neutral"
+            rp_badge = "🟢 美債利率平穩"
+            rp_msg = f"🟢 10Y 美債平穩（{tnx_px:.2f}%，日 {chg_bps:+.1f} bps），利率壓力可控。"
+
+        rate_pulse = {
+            "available": True,
+            "level": rp_level,
+            "badge": rp_badge,
+            "message": rp_msg,
+            "tnx_price": round(tnx_px, 2),
+            "chg_bps": round(chg_bps, 1),
+            "chg_5d_bps": round(chg_5d_bps, 1),
+            "vix_price": round(vix_px, 2) if vix_px else None,
+            "vix_change_pct": round(vix_chg_pct, 2) if (vix_q and vix_q.get("change_pct") is not None) else None,
+            "as_of": str(tnx_q.get("as_of") or ""),
+        }
+    else:
+        rate_pulse = {
+            "available": False,
+            "level": "neutral",
+            "badge": "—",
+            "message": "10Y 美債殖利率報價暫未載入",
+            "tnx_price": None,
+            "chg_bps": None,
+            "chg_5d_bps": None,
+            "vix_price": None,
+            "vix_change_pct": None,
+            "as_of": "",
+        }
+
     return {
         "fetched_at": datetime.now(tz=TZ_TAIPEI).strftime("%Y-%m-%d %H:%M:%S"),
         "tech_quotes": tech_quotes,
@@ -848,6 +929,7 @@ def fetch_live_macro_bundle(news_query: str | None = None) -> dict[str, Any]:
         "tech_is_extended": any_ext,
         "tech_session_label": dominant_session,
         "tech_sentiment": sentiment,
+        "rate_pulse": rate_pulse,
         "calendar": calendar,
         "news_macro": news_macro,
         "news": merged_news[:12],
@@ -901,12 +983,23 @@ def format_macro_bundle_text(bundle: dict[str, Any]) -> str:
                 detail = f"即時 {eff:+.2f}%"
             lines.append(f"  - [{q['session_label']}] {q['label']}：{q['price']:,.2f}（{detail}）｜更新 {q['as_of']}")
 
-    # 3. Global Macro Indices, Yields & FX
+    # 3. Global Macro Indices, Yields & FX (+ Phase 7 10Y bps Rate Pulse × VIX Cross-Check)
     lines.append("\n【全球總經大盤、美債殖利率與匯率指標】")
     for q in bundle.get("macro_quotes", []):
         if q.get("ok"):
-            unit = "%" if q["kind"] == "rate" else ""
-            lines.append(f"  - {q['label']}：{q['price']:,.2f}{unit}（{q['change_pct']:+.2f}%，更新 {q['as_of']}）")
+            if q["kind"] == "rate" and q.get("chg_bps") is not None:
+                b1 = float(q["chg_bps"])
+                b5 = float(q.get("chg_5d_bps") or 0.0)
+                lines.append(
+                    f"  - {q['label']}：{q['price']:,.2f}%（單日 {b1:+.1f} bps / 近 5 日 {b5:+.1f} bps，更新 {q['as_of']}）"
+                )
+            else:
+                unit = "%" if q["kind"] == "rate" else ""
+                lines.append(f"  - {q['label']}：{q['price']:,.2f}{unit}（{q['change_pct']:+.2f}%，更新 {q['as_of']}）")
+
+    rp = bundle.get("rate_pulse") or {}
+    if rp.get("available"):
+        lines.append(f"【★ 10Y 美債利率脈衝 × VIX 交叉警報 ({str(rp.get('level', 'neutral')).upper()})】：{rp.get('message', '')}")
 
     # 4. Dual-Track Breaking News (newest first!)
     news = bundle.get("news", [])

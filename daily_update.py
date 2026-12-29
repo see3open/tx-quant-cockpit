@@ -101,6 +101,9 @@ def main() -> int:
         progress_cb=lambda m: print(f"  {m}", flush=True),
     )
 
+    if stats.get("pending_today_notice"):
+        print(f"\n[當日更新狀態] {stats['pending_today_notice']}")
+
     if stats.get("errors"):
         print("\n[警示] 同步過程中出現以下非致命訊息：")
         for err in stats["errors"]:

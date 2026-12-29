@@ -412,9 +412,22 @@ def calc_foreign_options_metrics(inst_opt_df: pd.DataFrame) -> pd.DataFrame:
         sp_streaks.append(streak)
     opt["put_sp_streak"] = sp_streaks
 
-    # Divergence & hedge flags
+    # Divergence & hedge flags (Phase 7: filter weekly/monthly expiry dual-sided wipeout)
     opt["put_sp_val_flip"] = (opt["put_net_oi"] < 0) & (opt["put_net_val_b"] > 0)
-    opt["put_hedge_surge"] = opt["put_buy_oi_chg"] >= 4500
+    opt["put_expiry_wipeout"] = (opt["put_buy_oi_chg"] <= -4000) & (opt["put_sell_oi_chg"] <= -4000)
+    opt["put_hedge_unwind"] = (
+        (opt["put_buy_oi_chg"] <= -4500)
+        & (~opt["put_expiry_wipeout"])
+        & (opt["put_net_oi_chg"] <= -2500)
+    )
+    opt["put_hedge_surge"] = (
+        (opt["put_buy_oi_chg"] >= 4500)
+        & (
+            (opt["put_net_oi_chg"] >= 1500)
+            | (opt["put_net_val_chg_b"] >= 0.25)
+            | opt["put_sp_val_flip"]
+        )
+    )
     opt["call_val_retreat"] = (opt["call_net_oi"] > 0) & (
         (opt["call_net_val_b"] < 0) | (opt["call_net_val_chg_b"] <= -3.0)
     )
@@ -480,11 +493,30 @@ def build_options_diagnostic(row: Mapping[str, Any], prev_row: Mapping[str, Any]
     put_oi_i = int(put_oi)
     put_oi_chg_i = int(put_oi_chg or 0)
     put_val_f = float(put_val or 0.0)
+    put_val_chg_f = float(row.get("put_net_val_chg_b") or 0.0)
     put_buy_chg_i = int(put_buy_chg or 0)
+    put_sell_chg_i = int(row.get("put_sell_oi_chg") or 0)
     call_oi_i = int(call_oi)
     call_oi_chg_i = int(call_oi_chg or 0)
     call_val_f = float(call_val or 0.0)
     call_val_chg_f = float(call_val_chg or 0.0)
+
+    is_sp_flip = bool(row["put_sp_val_flip"]) if pd.notna(row.get("put_sp_val_flip")) else (put_oi_i < 0 and put_val_f > 0)
+    is_expiry_wipeout = (
+        bool(row["put_expiry_wipeout"])
+        if pd.notna(row.get("put_expiry_wipeout"))
+        else (put_buy_chg_i <= -4000 and put_sell_chg_i <= -4000)
+    )
+    is_hedge_unwind = (
+        bool(row["put_hedge_unwind"])
+        if pd.notna(row.get("put_hedge_unwind"))
+        else ((put_buy_chg_i <= -4500) and (not is_expiry_wipeout) and (put_oi_chg_i <= -2500))
+    )
+    is_hedge_surge = (
+        bool(row["put_hedge_surge"])
+        if pd.notna(row.get("put_hedge_surge"))
+        else ((put_buy_chg_i >= 4500) and ((put_oi_chg_i >= 1500) or (put_val_chg_f >= 0.25) or is_sp_flip))
+    )
 
     bullets: list[str] = []
     severity = "neutral"
@@ -528,13 +560,17 @@ def build_options_diagnostic(row: Mapping[str, Any], prev_row: Mapping[str, Any]
         headline = "🟡 外資賣權部位中性震盪"
         bullets.append(f"💰 **賣權金額**：賣權淨金額 `{put_val_f:+.2f}` 億{prev_val_txt}，尚未出現劇烈失衡。")
 
-    # 3. Single-day Put Buy OI surge alert (e.g. +9,329 contracts on 12/22!)
-    if put_buy_chg_i >= 4500:
+    # 3. Single-day Put Buy OI surge vs genuine hedge unwind vs expiry dual-sided wipeout
+    if is_hedge_surge:
         severity = "warning" if severity != "bearish" else "bearish"
         bullets.append(
             f"🚨 **避險急買警訊**：外資單日大舉買進賣權未平倉 **`+{put_buy_chg_i:,}` 口**避險，顯示大資金對短線急殺仍有戒心，切勿輕信表面 SP 口數！"
         )
-    elif put_buy_chg_i <= -4500:
+    elif is_expiry_wipeout:
+        bullets.append(
+            f"📌 **合約結算歸零過濾**：買進賣權（`{put_buy_chg_i:,}` 口）與賣出賣權（`{put_sell_chg_i:,}` 口）同步大減，屬週／月選到期自然結算，非避險退潮。"
+        )
+    elif is_hedge_unwind:
         bullets.append(f"✅ **避險退潮**：外資單日大減買進賣權 `{put_buy_chg_i:,}` 口，恐慌避險需求明顯降溫。")
 
     # 4. Call contracts & value check
@@ -669,11 +705,30 @@ def _score_official_pillars(
         call_val = float(row["call_net_val_b"])
         call_val_chg = float(row.get("call_net_val_chg_b") or 0.0)
         put_oi = int(row["put_net_oi"])
+        put_oi_chg = int(row.get("put_net_oi_chg") or 0)
         put_val = float(row["put_net_val_b"])
         put_val_chg = float(row.get("put_net_val_chg_b") or 0.0)
         put_buy_chg = int(row.get("put_buy_oi_chg") or 0)
+        put_sell_chg = int(row.get("put_sell_oi_chg") or 0)
         opt_z60 = float(row.get("opt_bull_val_z60")) if pd.notna(row.get("opt_bull_val_z60")) else 0.0
         opt_flow_chg = call_val_chg - put_val_chg
+
+        is_sp_flip = bool(row["put_sp_val_flip"]) if pd.notna(row.get("put_sp_val_flip")) else (put_oi < 0 and put_val > 0)
+        is_expiry_wipeout = (
+            bool(row["put_expiry_wipeout"])
+            if pd.notna(row.get("put_expiry_wipeout"))
+            else (put_buy_chg <= -4000 and put_sell_chg <= -4000)
+        )
+        is_hedge_unwind = (
+            bool(row["put_hedge_unwind"])
+            if pd.notna(row.get("put_hedge_unwind"))
+            else ((put_buy_chg <= -4500) and (not is_expiry_wipeout) and (put_oi_chg <= -2500))
+        )
+        is_hedge_surge = (
+            bool(row["put_hedge_surge"])
+            if pd.notna(row.get("put_hedge_surge"))
+            else ((put_buy_chg >= 4500) and ((put_oi_chg >= 1500) or (put_val_chg >= 0.25) or is_sp_flip))
+        )
 
         # (a) Debiased static level: 60d relative bullish/bearish options money (-12 ~ +12)
         p2 += float(np.clip(opt_z60 / 2.0 * 12.0, -12.0, 12.0))
@@ -701,10 +756,10 @@ def _score_official_pillars(
             p2 += min(7.0, 3.5 + abs(put_val) * 2.5)
             bull_reasons.append(f"外資真金白銀賣 Put（SP {put_oi:+,} 口 / 金額 {put_val:+.2f} 億），下檔支撐明確")
 
-        if put_buy_chg >= 4500:
+        if is_hedge_surge:
             p2 -= min(7.0, 3.5 + (put_buy_chg - 4500) / 1500.0)
             bear_reasons.append(f"🚨 外資單日急買賣權未平倉 +{put_buy_chg:,} 口避險，提防急殺測試支撐")
-        elif put_buy_chg <= -4500:
+        elif is_hedge_unwind:
             p2 += min(7.0, 3.5 + (abs(put_buy_chg) - 4500) / 1500.0)
             bull_reasons.append(f"外資單日大減賣權避險 {put_buy_chg:,} 口，恐慌情緒降溫")
 

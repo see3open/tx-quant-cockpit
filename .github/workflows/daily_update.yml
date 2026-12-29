@@ -2,12 +2,14 @@ name: Daily TAIFEX & TWSE Update
 
 on:
   schedule:
-    # Mon-Fri 15:45 Taipei Time (UTC 07:45) - After TAIFEX OpenAPI & TWSE close reports publish
-    - cron: '45 7 * * 1-5'
-    # Mon-Fri 20:45 Taipei Time (UTC 12:45) - US DST 08:30 ET macro releases (CPI/PCE/NFP/GDP) + early margin
-    - cron: '45 12 * * 1-5'
-    # Mon-Fri 21:45 Taipei Time (UTC 13:45) - US Standard Time 08:30 ET macro releases + TWSE margin (MI_MARGN)
-    - cron: '45 13 * * 1-5'
+    # Mon-Fri 16:10 Taipei Time (UTC 08:10) - TWSE close + BFI82U + TAIFEX early web grab
+    - cron: '10 8 * * 1-5'
+    # Mon-Fri 18:20 Taipei Time (UTC 10:20) - FinMind 18:00 batch (TAIFEX inst_fut / inst_opt / fut_daily / walls)
+    - cron: '20 10 * * 1-5'
+    # Mon-Fri 19:20 Taipei Time (UTC 11:20) - TAIFEX OpenAPI v1 19:00 full 5-table overwrite (incl. Top-10 Large Traders)
+    - cron: '20 11 * * 1-5'
+    # Mon-Fri 21:30 Taipei Time (UTC 13:30) - TWSE margin balance (MI_MARGN) + US 08:30 ET macro releases
+    - cron: '30 13 * * 1-5'
     # Mon-Fri 23:15 Taipei Time (UTC 15:15) - After US 10:00 ET releases (ISM PMI / JOLTs / Michigan) & US market open
     - cron: '15 15 * * 1-5'
   workflow_dispatch:
@@ -31,7 +33,7 @@ concurrency:
 jobs:
   update-market-data:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -54,6 +56,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          set -euo pipefail
           DAYS="${{ github.event.inputs.days || '60' }}"
           AI_FLAG=""
           if [ "${{ github.event.inputs.run_ai_brief || 'true' }}" = "true" ] && [ -n "$GEMINI_API_KEY" ]; then
@@ -63,6 +66,7 @@ jobs:
           if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             TG_FLAG="--telegram"
           fi
+          echo "=== [Sync] target_days=$DAYS AI=$AI_FLAG TG=$TG_FLAG ==="
           python daily_update.py --days "$DAYS" --checkpoint $AI_FLAG $TG_FLAG
 
       - name: Verify SQLite data integrity

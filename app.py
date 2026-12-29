@@ -412,7 +412,7 @@ def apply_quant_layout(fig: go.Figure, height: int = 520, title: str = "") -> go
     return fig
 
 
-def _us_quote_plain_hint(sym: str, price: float, chg_pct: float) -> str:
+def _us_quote_plain_hint(sym: str, price: float, chg_pct: float, chg_bps: float | None = None) -> str:
     if sym == "SOXX":
         return "費半 ETF 最即時風向・跌幅>2% 易拖累台指跳空" if chg_pct < -1.5 else ("費半 ETF 偏強・利多台股電子" if chg_pct > 1.5 else "費半 ETF 震盪整理")
     if sym == "NVDA":
@@ -440,7 +440,12 @@ def _us_quote_plain_hint(sym: str, price: float, chg_pct: float) -> str:
     if sym == "^VIX":
         return "恐慌指數偏高（波動大、防急殺）" if price >= 20 else "市場情緒平穩（低於 20）"
     if sym == "^TNX":
-        return "美債殖利率偏高（壓抑科技股估值）" if price >= 4.5 else "利率壓力可控"
+        bps_tag = f"（單日 {chg_bps:+.1f} bps）" if chg_bps is not None else ""
+        if price >= 5.0:
+            return f"10Y 美債處於 5% 以上壓抑高壓區{bps_tag}・嚴防單日急彈壓殺科技股估值"
+        if price >= 4.5:
+            return f"10Y 美債處於 4.5%~5.0% 偏高區{bps_tag}・留意單日 >=8 bps 利率脈衝"
+        return f"10Y 美債利率壓力可控{bps_tag}"
     if sym == "DX-Y.NYB":
         return "美元走強壓抑風險資產與外資買盤" if chg_pct > 0 else "美元轉弱有利資金回流新興市場與台股"
     if sym == "TWD=X":
@@ -502,6 +507,7 @@ with st.sidebar:
                     db_path=DEFAULT_DB_PATH,
                     progress_cb=lambda msg: st.write(msg),
                 )
+                st.session_state["last_sync_pending_notice"] = str(sync_stats.get("pending_today_notice") or "")
                 st.cache_data.clear()
                 status.update(
                     label=f"同步完成！最新交易日：{sync_stats.get('latest_trade_date', '-')}",
@@ -511,6 +517,9 @@ with st.sidebar:
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
                 status.update(label=f"同步失敗：{exc}", state="error")
+
+    if st.session_state.get("last_sync_pending_notice"):
+        st.info(st.session_state["last_sync_pending_notice"])
 
     st.divider()
 
@@ -836,6 +845,29 @@ with tab1:
             )
         pills_html = "".join(pills_parts)
         post_hint = ' <span style="color:#94A3B8;font-size:0.73rem;">（盤後已累計正規盤＋盤後總漲跌）</span>' if any_post else ""
+        # Phase 7: Compact 10Y Treasury bps Rate Pulse × VIX capsule row
+        rp = macro_bundle.get("rate_pulse") or {}
+        rp_html = ""
+        if rp.get("available"):
+            rp_lv = str(rp.get("level") or "neutral")
+            rp_styles = {
+                "danger": ("rgba(255,83,112,0.14)", "rgba(255,83,112,0.42)", "#FF8095"),
+                "warning": ("rgba(245,158,11,0.14)", "rgba(245,158,11,0.42)", "#FBBF24"),
+                "bullish": ("rgba(0,212,170,0.13)", "rgba(0,212,170,0.38)", "#00D4AA"),
+                "neutral": ("rgba(148,163,184,0.10)", "rgba(148,163,184,0.26)", "#CBD5E1"),
+            }
+            rp_bg, rp_bd, rp_fg = rp_styles.get(rp_lv, rp_styles["neutral"])
+            tnx_s = f"{float(rp['tnx_price']):.2f}%"
+            b1_s = f"{float(rp['chg_bps']):+.1f} bps"
+            b5_s = f"{float(rp['chg_5d_bps']):+.1f} bps"
+            rp_msg_e = _e(str(rp.get("message") or ""))
+            rp_html = (
+                f'<div style="margin-top:0.44rem;padding:0.32rem 0.62rem;border-radius:8px;background:{rp_bg};border:1px solid {rp_bd};'
+                f'display:flex;align-items:center;flex-wrap:wrap;gap:0.45rem;font-size:0.76rem;line-height:1.45;">'
+                f'<span class="nowrap" style="font-family:\'JetBrains Mono\',monospace;font-weight:700;color:{rp_fg};">'
+                f'🏦 10Y 美債 {tnx_s}（日 {b1_s}｜5日 {b5_s}）</span>'
+                f'<span style="color:#E2E8F0;">{rp_msg_e}</span></div>'
+            )
         st.markdown(
             f'<div class="premarket-strip">'
             f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.38rem;">'
@@ -843,6 +875,7 @@ with tab1:
             f'<span style="color:#38BDF8;font-weight:600;">[{_e(macro_bundle.get("tech_session_label", "LIVE"))}]</span>{post_hint}</span>'
             f'<span style="font-size:0.77rem;color:#FBBF24;font-weight:600;">{_e(macro_bundle.get("tech_sentiment", ""))}</span></div>'
             f'<div>{pills_html}</div>'
+            f'{rp_html}'
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -1143,6 +1176,20 @@ with tab1:
         call_oi_v = latest.get("call_net_oi")
         call_val_v = latest.get("call_net_val_b")
         is_sp_trap = bool(latest.get("put_sp_val_flip")) if pd.notna(latest.get("put_sp_val_flip")) else False
+        is_exp_wipe_k2 = bool(latest.get("put_expiry_wipeout")) if pd.notna(latest.get("put_expiry_wipeout")) else False
+        k2_plain = (
+            "⚠️ 賣 Put 口數為負但金額翻正，實為買價平 Put 避險、支撐鬆動！（註：買賣權雙邊同步大減為合約到期結算，非避險退潮）"
+            if (is_sp_trap and is_exp_wipe_k2)
+            else (
+                "⚠️ 賣 Put 口數為負但金額翻正，實為買價平 Put 避險、支撐鬆動！"
+                if is_sp_trap
+                else (
+                    "📌 買賣權未平倉雙邊同步大減屬週／月選到期自然結算，不視為避險退潮"
+                    if is_exp_wipe_k2
+                    else "詳見 Tab 2 追蹤外資與自營商買賣權是否對作"
+                )
+            )
+        )
         render_kpi_card(
             label="外資 PUT 淨口數 × 金額",
             value=f"{_fmt_int(put_oi_v, True)} 口" if pd.notna(put_oi_v) else "—",
@@ -1151,10 +1198,10 @@ with tab1:
                 f"PUT 金額：<b>{_nw(_fmt_num(put_val_v, '+.2f', ' 億'))}</b> ｜ 買 Put：<b>{_nw(_fmt_int(latest.get('put_buy_oi_chg'), True) + ' 口')}</b><br>"
                 f"CALL：<b>{_nw(_fmt_int(call_oi_v, True) + ' 口')}</b> ｜ <b>{_nw(_fmt_num(call_val_v, '+.2f', ' 億'))}</b>"
             ),
-            plain_text="⚠️ 賣 Put 口數為負但金額翻正，實為買價平 Put 避險、支撐鬆動！" if is_sp_trap else "詳見 Tab 2 追蹤外資與自營商買賣權是否對作",
-            badge_text="🚨 賣 Put 金額翻正警訊" if is_sp_trap else opt_diag.get("headline", "選擇權追蹤")[:16],
-            badge_bg="rgba(255,83,112,0.18)" if is_sp_trap else "rgba(56,189,248,0.15)",
-            badge_fg="#FF6B86" if is_sp_trap else "#38BDF8",
+            plain_text=k2_plain,
+            badge_text="🚨 賣 Put 金額翻正警訊" if is_sp_trap else ("📌 合約結算歸零過濾" if is_exp_wipe_k2 else opt_diag.get("headline", "選擇權追蹤")[:16]),
+            badge_bg="rgba(255,83,112,0.18)" if is_sp_trap else ("rgba(148,163,184,0.18)" if is_exp_wipe_k2 else "rgba(56,189,248,0.15)"),
+            badge_fg="#FF6B86" if is_sp_trap else ("#CBD5E1" if is_exp_wipe_k2 else "#38BDF8"),
         )
 
     with k3:
@@ -1521,6 +1568,8 @@ with tab2:
         call_val = float(latest["call_net_val_b"])
         call_val_chg = float(latest.get("call_net_val_chg_b") or 0.0)
         is_sp_flip_tab2 = bool(latest.get("put_sp_val_flip")) if pd.notna(latest.get("put_sp_val_flip")) else False
+        is_hedge_surge_tab2 = bool(latest.get("put_hedge_surge")) if pd.notna(latest.get("put_hedge_surge")) else False
+        is_exp_wipe_tab2 = bool(latest.get("put_expiry_wipeout")) if pd.notna(latest.get("put_expiry_wipeout")) else False
 
         with o1:
             p_buy_txt = f"{int(latest['put_buy_oi']):,} 口"
@@ -1533,15 +1582,35 @@ with tab2:
                 plain_text="口數負＝淨賣 Put (SP)；但若金額同時翻正代表下檔支撐在鬆動！",
             )
         with o2:
+            o2_badge = (
+                "🚨 翻正承壓警訊"
+                if is_sp_flip_tab2
+                else ("🚨 避險急買" if is_hedge_surge_tab2 else ("📌 合約結算歸零" if is_exp_wipe_tab2 else None))
+            )
+            o2_bbg = "rgba(255,83,112,0.18)" if (is_sp_flip_tab2 or is_hedge_surge_tab2) else "rgba(148,163,184,0.18)"
+            o2_bfg = "#FF6B86" if (is_sp_flip_tab2 or is_hedge_surge_tab2) else "#CBD5E1"
+            o2_plain = (
+                "賣 Put 金額翻正承壓；買賣權同步大減屬合約到期結算，非避險退潮！"
+                if (is_sp_flip_tab2 and is_exp_wipe_tab2)
+                else (
+                    "單日急買賣權避險 + 金額翻正＝防急殺警訊！"
+                    if (put_val > 0 or is_hedge_surge_tab2)
+                    else (
+                        "買賣權未平倉雙邊大減屬到期自然結算，非避險退潮"
+                        if is_exp_wipe_tab2
+                        else "負值越大代表外資賣 Put 守底越穩"
+                    )
+                )
+            )
             render_kpi_card(
                 label="賣權 PUT 淨金額（億元）",
                 value=f"{put_val:+.2f} 億",
                 value_color=UP_COLOR if put_val > 0 else DOWN_COLOR,
                 sub_html=f"前日淨金額：<b>{_nw(_fmt_num(put_val_prev, '+.2f', ' 億'))}</b><br>買進賣權日增：<b>{_nw(f'{put_buy_chg:+,} 口')}</b>",
-                badge_text="🚨 翻正承壓警訊" if is_sp_flip_tab2 else ("🚨 避險急買" if put_buy_chg >= 4500 else None),
-                badge_bg="rgba(255,83,112,0.18)",
-                badge_fg="#FF6B86",
-                plain_text="單日急買賣權避險 + 金額翻正＝防急殺警訊！" if (put_val > 0 or put_buy_chg >= 4500) else "負值越大代表外資賣 Put 守底越穩",
+                badge_text=o2_badge,
+                badge_bg=o2_bbg,
+                badge_fg=o2_bfg,
+                plain_text=o2_plain,
             )
         with o3:
             render_kpi_card(
@@ -1955,15 +2024,36 @@ def render_us_live_monitor_fragment() -> None:
         for q in macro_list:
             if not q.get("ok"):
                 continue
-            chg_pct = float(q["change_pct"]) if q.get("change_pct") is not None else 0.0
-            unit = "%" if q["kind"] == "rate" else ""
-            c_col = UP_COLOR if chg_pct > 0 else (DOWN_COLOR if chg_pct < 0 else TEXT_COLOR)
-            chips.append(
-                f'<div class="macro-chip"><span style="color:#94A3B8;">{_e(q["label"])}</span> '
-                f'<b style="color:#F8FAFC;font-family:\'JetBrains Mono\',monospace;">{q["price"]:,.2f}{unit}</b> '
-                f'<span style="color:{c_col};font-weight:700;font-family:\'JetBrains Mono\',monospace;">({chg_pct:+.2f}%)</span></div>'
-            )
+            if q["kind"] == "rate" and q.get("chg_bps") is not None:
+                b1 = float(q["chg_bps"])
+                b5 = float(q.get("chg_5d_bps") or 0.0)
+                c_col = UP_COLOR if b1 > 0 else (DOWN_COLOR if b1 < 0 else TEXT_COLOR)
+                tip_txt = _e(f"{q['label']} {q['price']:.2f}%｜單日 {b1:+.1f} bps / 近 5 日 {b5:+.1f} bps｜{_us_quote_plain_hint(q['symbol'], float(q['price']), float(q.get('change_pct') or 0.0), chg_bps=b1)}")
+                chips.append(
+                    f'<div class="macro-chip" title="{tip_txt}"><span style="color:#94A3B8;">{_e(q["label"])}</span> '
+                    f'<b style="color:#F8FAFC;font-family:\'JetBrains Mono\',monospace;">{q["price"]:.2f}%</b> '
+                    f'<span style="color:{c_col};font-weight:700;font-family:\'JetBrains Mono\',monospace;">({b1:+.1f} bps)</span></div>'
+                )
+            else:
+                chg_pct = float(q["change_pct"]) if q.get("change_pct") is not None else 0.0
+                unit = "%" if q["kind"] == "rate" else ""
+                c_col = UP_COLOR if chg_pct > 0 else (DOWN_COLOR if chg_pct < 0 else TEXT_COLOR)
+                tip_txt = _e(_us_quote_plain_hint(q["symbol"], float(q["price"]), chg_pct))
+                chips.append(
+                    f'<div class="macro-chip" title="{tip_txt}"><span style="color:#94A3B8;">{_e(q["label"])}</span> '
+                    f'<b style="color:#F8FAFC;font-family:\'JetBrains Mono\',monospace;">{q["price"]:,.2f}{unit}</b> '
+                    f'<span style="color:{c_col};font-weight:700;font-family:\'JetBrains Mono\',monospace;">({chg_pct:+.2f}%)</span></div>'
+                )
         st.markdown(f'<div class="macro-strip">{"".join(chips)}</div>', unsafe_allow_html=True)
+
+    rp_tab4 = mb.get("rate_pulse") or {}
+    if rp_tab4.get("available"):
+        rp_lv = str(rp_tab4.get("level") or "neutral")
+        rp_col = "#FF8095" if rp_lv == "danger" else ("#FBBF24" if rp_lv == "warning" else ("#00D4AA" if rp_lv == "bullish" else "#94A3B8"))
+        st.markdown(
+            f'<div class="plain-hint" style="margin-top:-0.35rem;color:{rp_col};">{_e(str(rp_tab4.get("message") or ""))}</div>',
+            unsafe_allow_html=True,
+        )
 
 
 with tab4:
